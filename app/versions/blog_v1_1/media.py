@@ -2,21 +2,159 @@
 
 import asyncio
 import hashlib
+import json
 import logging
 import os
 import tempfile
+import subprocess
 import uuid
 from contextlib import suppress
 from urllib.parse import quote
+from PIL import Image
 
 import sqlalchemy as sa
-from app.blog.content import clean_text, slug_base
-from app.blog.media import FORMATS, SLOTS, cleanup, probe, signature
-from app.blog.schema import blog_assets
-from app.blog.service import record_audit
+from .content import clean_text, slug_base
+from .probe_process import probe_output
+from .schema import blog_assets
+from .service import record_audit
 from fastapi import HTTPException
 
 logger = logging.getLogger(__name__)
+SLOTS = asyncio.Semaphore(2)
+# MIME, extension, maximum bytes, expected ffprobe codecs.
+FORMATS = {
+    "image/png": ("png", 10 * 1024**2, {"png"}),
+    "image/jpeg": ("jpg", 10 * 1024**2, {"mjpeg"}),
+    "image/webp": ("webp", 10 * 1024**2, {"webp"}),
+    "video/mp4": ("mp4", 64 * 1024**2, {"h264", "hevc", "av1", "mpeg4"}),
+    "video/webm": ("webm", 64 * 1024**2, {"vp8", "vp9", "av1"}),
+    "audio/mpeg": ("mp3", 25 * 1024**2, {"mp3"}),
+    "audio/wav": (
+        "wav",
+        25 * 1024**2,
+        {"pcm_s16le", "pcm_s24le", "pcm_s32le", "pcm_f32le", "pcm_u8"},
+    ),
+    "audio/ogg": ("ogg", 25 * 1024**2, {"opus", "vorbis", "flac"}),
+}
+
+async def cleanup(client, bucket, key, version=None):
+    try:
+        await asyncio.wait_for(
+            client.delete_object(
+                Bucket=bucket, Key=key, **({"VersionId": version} if version else {})
+            ),
+            15,
+        )
+    except Exception as error:
+        # Object keys are server-generated, not credentials or request content.
+        logger.warning(
+            "Blog orphan cleanup required object_key=%s error_type=%s", key, type(error).__name__
+        )
+
+def signature(data, mime):
+    checks = {
+        "image/png": data.startswith(b"\x89PNG\r\n\x1a\n"),
+        "image/jpeg": data.startswith(b"\xff\xd8\xff"),
+        "image/webp": data[:4] == b"RIFF" and data[8:12] == b"WEBP",
+        "video/mp4": data[4:8] == b"ftyp",
+        "video/webm": data.startswith(b"\x1aE\xdf\xa3"),
+        "audio/mpeg": data.startswith(b"ID3")
+        or len(data) > 1
+        and data[0] == 255
+        and data[1] & 224 == 224,
+        "audio/wav": data[:4] == b"RIFF" and data[8:12] == b"WAVE",
+        "audio/ogg": data.startswith(b"OggS"),
+    }
+    return checks.get(mime, False)
+
+def probe_image(path, mime):
+    """Validate image content without requiring a system ffprobe executable."""
+    formats = [{"image/png": "PNG", "image/jpeg": "JPEG", "image/webp": "WEBP"}[mime]]
+    try:
+        with Image.open(path, formats=formats) as image:
+            width, height = image.size
+            if not width or not height or width * height > 40_000_000:
+                raise ValueError()
+            image.verify()
+        # verify() checks structure; decoding also rejects truncated pixel data.
+        with Image.open(path, formats=formats) as image:
+            image.load()
+        return {"width": width, "height": height, "duration_seconds": None}
+    except (OSError, ValueError, SyntaxError, Image.DecompressionBombError):
+        raise HTTPException(422, "Invalid or unsupported media content.") from None
+
+
+async def probe(path, mime):
+    if mime.startswith("image/"):
+        task = asyncio.create_task(asyncio.to_thread(probe_image, path, mime))
+        try:
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            with suppress(Exception):
+                await task
+            raise
+    try:
+        returncode, output = await probe_output(
+            [
+                "ffprobe",
+                "-v",
+                "error",
+                "-format_whitelist",
+                {
+                    "image/png": "png_pipe",
+                    "image/jpeg": "jpeg_pipe",
+                    "image/webp": "webp_pipe",
+                    "video/mp4": "mov",
+                    "video/webm": "matroska,webm",
+                    "audio/mpeg": "mp3",
+                    "audio/wav": "wav",
+                    "audio/ogg": "ogg",
+                }[mime],
+                "-protocol_whitelist",
+                "file",
+                "-probesize",
+                "5242880",
+                "-analyzeduration",
+                "5000000",
+                "-show_entries",
+                "stream=codec_name,codec_type,width,height:format=duration",
+                "-of",
+                "json",
+                path,
+            ]
+        )
+    except subprocess.TimeoutExpired:
+        raise HTTPException(503, "Blog media validation timed out. Retry the upload.") from None
+    except OSError:
+        raise HTTPException(
+            503, "Blog media validation requires ffprobe on the admin server."
+        ) from None
+    try:
+        if returncode or len(output) > 65536:
+            raise ValueError()
+        info = json.loads(output)
+        streams = info.get("streams", [])
+        expected = "video" if mime.startswith(("image/", "video/")) else "audio"
+        selected = [s for s in streams if s.get("codec_type") == expected]
+        if (
+            not selected
+            or selected[0].get("codec_name") not in FORMATS[mime][2]
+            or len(streams) > 8
+        ):
+            raise ValueError()
+        if mime.startswith("audio/") and any(s.get("codec_type") != "audio" for s in streams):
+            raise ValueError()
+        width, height = selected[0].get("width"), selected[0].get("height")
+        if expected == "video" and (not width or not height or width * height > 40_000_000):
+            raise ValueError()
+        duration = None
+        if not mime.startswith("image/"):
+            duration = float(info.get("format", {}).get("duration", 0))
+            if not 0 < duration <= 14400:
+                raise ValueError()
+        return {"width": width, "height": height, "duration_seconds": duration}
+    except (ValueError, KeyError, TypeError):
+        raise HTTPException(422, "Invalid or unsupported media content.") from None
 
 
 async def upload(request, scope, db, storage, filename, token, title):

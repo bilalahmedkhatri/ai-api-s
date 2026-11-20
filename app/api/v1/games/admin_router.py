@@ -3,9 +3,9 @@
 from datetime import UTC, datetime
 
 import sqlalchemy as sa
-from app.games.contracts import GameCommentResponse, GameInput, GamePatch, GameResponse, ModerationInput
-from app.games.database import games_session
-from app.games.schema import game_comments, games
+from app.api.v1.games.contracts import GameCommentResponse, GameInput, GamePatch, GameResponse, ModerationInput
+from app.api.v1.games.database import games_session
+from app.api.v1.games.schema import game_comments, games
 from app.services.dashboard import check_origin, member, require_admin
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from sqlalchemy.exc import IntegrityError, SQLAlchemyError

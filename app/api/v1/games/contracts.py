@@ -10,6 +10,33 @@ class StrictInput(BaseModel):
     model_config = ConfigDict(extra="forbid", strict=True)
 
 
+class VerdictInput(StrictInput):
+    summary: str = Field(min_length=1)
+    badge: str = Field(min_length=1, max_length=64)
+    pros: list[str] = Field(default_factory=list)
+    cons: list[str] = Field(default_factory=list)
+
+
+class SystemSpecInput(StrictInput):
+    os: str = Field(min_length=1)
+    cpu: str = Field(min_length=1)
+    gpu: str = Field(min_length=1)
+    ram: str = Field(min_length=1)
+    storage: str = Field(min_length=1)
+
+
+class SpecsInput(StrictInput):
+    min: SystemSpecInput
+    recommended: SystemSpecInput
+
+
+class PurchaseLinksInput(StrictInput):
+    steam: str | None = None
+    playstation: str | None = None
+    xbox: str | None = None
+    epic: str | None = None
+
+
 class GameInput(StrictInput):
     id: str = Field(min_length=1, max_length=64)
     slug: str = Field(min_length=1, max_length=128)
@@ -26,11 +53,11 @@ class GameInput(StrictInput):
     release_date: date | None = None
     release_window: str | None = Field(default=None, max_length=64)
     release_status: Literal["released", "upcoming", "early_access"] = "released"
-    editorial_score: float | None = Field(default=None, ge=0, le=10)
+    rating: float | None = Field(default=None, ge=0, le=10)
     metacritic_score: int | None = Field(default=None, ge=0, le=100)
-    verdict: dict | None = None
-    specs: dict | None = None
-    purchase_links: dict | None = None
+    verdict: VerdictInput | None = None
+    specs: SpecsInput | None = None
+    purchase_links: PurchaseLinksInput | None = None
     publish_status: Literal["draft", "published"] = "draft"
     trending: bool = False
     is_featured: bool = False
@@ -64,11 +91,11 @@ class GamePatch(StrictInput):
     release_date: date | None = None
     release_window: str | None = Field(default=None, max_length=64)
     release_status: Literal["released", "upcoming", "early_access"] | None = None
-    editorial_score: float | None = Field(default=None, ge=0, le=10)
+    rating: float | None = Field(default=None, ge=0, le=10)
     metacritic_score: int | None = Field(default=None, ge=0, le=100)
-    verdict: dict | None = None
-    specs: dict | None = None
-    purchase_links: dict | None = None
+    verdict: VerdictInput | None = None
+    specs: SpecsInput | None = None
+    purchase_links: PurchaseLinksInput | None = None
     publish_status: Literal["draft", "published"] | None = None
     trending: bool | None = None
     is_featured: bool | None = None
@@ -106,6 +133,10 @@ class ModerationInput(StrictInput):
     moderation_status: Literal["pending", "approved", "rejected"]
 
 
+class VoteInput(StrictInput):
+    vote: Literal["up", "down"]
+
+
 class GameCommentResponse(BaseModel):
     id: str
     game_id: str
@@ -134,11 +165,11 @@ class GameResponse(BaseModel):
     release_date: date | None
     release_window: str | None
     release_status: str
-    editorial_score: float | None
+    rating: float | None
     metacritic_score: int | None
-    verdict: dict | None
-    specs: dict | None
-    purchase_links: dict | None
+    verdict: VerdictInput | None
+    specs: SpecsInput | None
+    purchase_links: PurchaseLinksInput | None
     publish_status: str
     trending: bool
     is_featured: bool
@@ -158,4 +189,4 @@ class SimilarGameResponse(BaseModel):
     platforms: list[str]
     release_date: date | None
     release_status: str
-    editorial_score: float | None
+    rating: float | None

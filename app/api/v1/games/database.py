@@ -6,7 +6,7 @@ from uuid import uuid4
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import NullPool
 
-from app.games.config import games_database_url
+from app.api.v1.games.config import games_database_url
 
 
 def create_games_engine(url):

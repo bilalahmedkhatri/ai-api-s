@@ -8,9 +8,9 @@ import sqlalchemy as sa
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.schema import CreateIndex, CreateTable
 
-from app.games.config import games_database_url
-from app.games.database import create_games_engine
-from app.games.schema import game_comments, games, metadata
+from app.api.v1.games.config import games_database_url
+from app.api.v1.games.database import create_games_engine
+from app.api.v1.games.schema import game_comments, games, metadata
 
 REVISION = "games_0001"
 VERSION_TABLE = sa.Table(

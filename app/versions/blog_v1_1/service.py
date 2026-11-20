@@ -1,13 +1,73 @@
 """V1.1 writes use an additive column while reusing V1 business rules."""
 
+import contextlib
+import copy
+import logging
+import unicodedata
 import uuid
+from datetime import UTC, datetime
 
 import sqlalchemy as sa
-from app.blog import service as legacy
-from app.versions.blog_v1_1.details import bind_details
-from app.versions.blog_v1_1.schema import posts
+from . import service as legacy
+from .details import bind_details
+from .schema import posts
 from fastapi import HTTPException
+from .schema import blog_categories as categories
 from sqlalchemy.exc import IntegrityError
+from app.models.dashboard import AuditLog, Membership
+
+logger = logging.getLogger(__name__)
+
+def utcnow():
+    return datetime.now(UTC)
+
+
+async def owned_posts(central, app_key, membership_id):
+    # Legacy ownership comes only from an unambiguous successful creation audit.
+    prefix = f"{app_key}:post:"
+    targets = (
+        (
+            await central.execute(
+                sa.select(AuditLog.target)
+                .where(
+                    AuditLog.action == "BLOG_POST_CREATE",
+                    AuditLog.status.between(200, 299),
+                    AuditLog.actor_membership_id.is_not(None),
+                    AuditLog.target.startswith(prefix, autoescape=True),
+                )
+                .group_by(AuditLog.target)
+                .having(
+                    sa.func.count(sa.distinct(AuditLog.actor_membership_id)) == 1,
+                    sa.func.min(AuditLog.actor_membership_id) == membership_id,
+                )
+            )
+        )
+        .scalars()
+        .all()
+    )
+    ids = [
+        int(value)
+        for target in targets
+        if (value := target[len(prefix) :]).isascii()
+        and value.isdecimal()
+        and 0 < int(value) <= 2147483647
+        and str(int(value)) == value
+    ]
+    owner = posts.c.metadata_json["created_by_membership_id"].as_string()
+    return sa.or_(
+        sa.cast(owner, sa.String) == str(membership_id),
+        sa.and_(owner.is_(None), posts.c.id.in_(ids)),
+    )
+
+
+async def find_post(db, identifier, ownership=None):
+    statement = sa.select(posts).where(posts.c.id == identifier)
+    if ownership is not None:
+        statement = statement.where(ownership)
+    row = (await db.execute(statement)).mappings().one_or_none()
+    if row is None:
+        raise HTTPException(404, "Blog post not found.")
+    return dict(row)
 
 
 async def prepare_details(db, values, body, uploader_id=None):
@@ -162,3 +222,98 @@ async def update_post(
             ):
                 raise
     raise HTTPException(409, "Post slug could not be allocated. Retry the operation.")
+
+async def list_posts(
+    db, *, page=1, page_size=20, status=None, locale=None, search=None, ownership=None, admin=True
+):
+    conditions = []
+    if status:
+        conditions.append(posts.c.status == status)
+    if locale:
+        conditions.append(posts.c.locale == locale)
+    if search:
+        conditions.append(
+            sa.or_(
+                posts.c.title.icontains(search, autoescape=True),
+                posts.c.slug.icontains(search, autoescape=True),
+            )
+        )
+    mine = ownership if ownership is not None else sa.false()
+    visible = sa.true() if admin else mine
+    conditions.append(visible)
+    counts = (
+        (
+            await db.execute(
+                sa.select(
+                    sa.func.count().filter(sa.and_(*conditions)).label("filtered"),
+                    sa.func.count().filter(mine).label("mine"),
+                    sa.func.count().label("total"),
+                ).select_from(posts)
+            )
+        )
+        .mappings()
+        .one()
+    )
+    statement = (
+        sa.select(*(column for column in posts.c if column.name != "content_json"))
+        .where(*conditions)
+        .order_by(posts.c.updated_at.desc(), posts.c.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    )
+    items = [dict(row) for row in (await db.execute(statement)).mappings().all()]
+    return {
+        "items": items,
+        "total": counts["filtered"],
+        "page": page,
+        "page_size": page_size,
+        "scope": "all" if admin else "own",
+        "counts": {"mine": counts["mine"], "total": counts["total"]},
+    }
+
+
+async def list_categories(db, *, search=None, page=1, page_size=50):
+    condition = []
+    if search:
+        condition.append(
+            categories.c.normalized_name.contains(
+                unicodedata.normalize("NFKC", search).casefold(), autoescape=True
+            )
+        )
+    total = (
+        await db.execute(sa.select(sa.func.count()).select_from(categories).where(*condition))
+    ).scalar_one()
+    rows = (
+        (
+            await db.execute(
+                sa.select(categories)
+                .where(*condition)
+                .order_by(categories.c.normalized_name, categories.c.id)
+                .offset((page - 1) * page_size)
+                .limit(page_size)
+            )
+        )
+        .mappings()
+        .all()
+    )
+    return {
+        "items": [dict(row) for row in rows],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+    }
+
+
+async def record_audit(central, membership, action, target):
+    # The app transaction is already committed. Audit failure must not turn success into a retry.
+    try:
+        await audit(central, membership, action, target)
+        await central.commit()
+        return True
+    except Exception as error:
+        with contextlib.suppress(Exception):
+            await central.rollback()
+        logger.warning(
+            "Blog write committed; central audit unavailable error_type=%s", type(error).__name__
+        )
+        return False

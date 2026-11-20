@@ -7,8 +7,8 @@ import tempfile
 from contextlib import suppress
 from urllib.parse import unquote, urlsplit
 
-from app.blog import media
-from app.blog.content import slug_base
+from . import media
+from .content import slug_base
 from app.core.config import settings
 from fastapi import HTTPException
 from itsdangerous import BadSignature, URLSafeTimedSerializer

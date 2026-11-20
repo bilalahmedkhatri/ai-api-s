@@ -4,9 +4,9 @@ from uuid import uuid4
 
 import sqlalchemy as sa
 from app.core.auth import get_current_api_key
-from app.games.contracts import CommentInput, GameCommentResponse, GameResponse, SimilarGameResponse
-from app.games.database import games_session
-from app.games.schema import game_comments, games
+from app.api.v1.games.contracts import CommentInput, GameCommentResponse, GameResponse, SimilarGameResponse, VoteInput
+from app.api.v1.games.database import games_session
+from app.api.v1.games.schema import game_comments, games
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.exc import SQLAlchemyError
 
@@ -32,12 +32,35 @@ async def list_games(
     limit: int = Query(default=24, ge=1, le=100),
     offset: int = Query(default=0, ge=0, le=10000),
     genre: str | None = Query(default=None, max_length=64),
+    platform: str | None = Query(default=None, max_length=64),
+    status: str | None = Query(default=None, pattern="^(released|upcoming|early_access)$"),
+    min_rating: float | None = Query(default=None, ge=0, le=10),
+    query: str | None = Query(default=None, max_length=128),
+    sort: str = Query(default="popular", pattern="^(popular|rating|newest)$"),
     session=Depends(database),
 ):
     statement = sa.select(games).where(games.c.publish_status == "published")
     if genre:
         statement = statement.where(games.c.genres.overlap([genre]))
-    statement = statement.order_by(games.c.is_featured.desc(), games.c.updated_at.desc()).limit(limit).offset(offset)
+    if platform:
+        statement = statement.where(games.c.platforms.overlap([platform]))
+    if status:
+        statement = statement.where(games.c.release_status == status)
+    if min_rating is not None:
+        statement = statement.where(games.c.rating >= min_rating)
+    if query:
+        search = f"%{query.strip()}%"
+        statement = statement.where(sa.or_(
+            games.c.title.ilike(search), games.c.excerpt.ilike(search),
+            games.c.developer.ilike(search), games.c.publisher.ilike(search),
+        ))
+    if sort == "rating":
+        statement = statement.order_by(games.c.rating.desc().nullslast(), games.c.title)
+    elif sort == "newest":
+        statement = statement.order_by(games.c.release_date.desc().nullslast(), games.c.title)
+    else:
+        statement = statement.order_by(games.c.metacritic_score.desc().nullslast(), games.c.rating.desc().nullslast())
+    statement = statement.limit(limit).offset(offset)
     return [row_dict(row) for row in (await session.execute(statement)).all()]
 
 
@@ -69,24 +92,24 @@ async def similar_games(
             games.c.id, games.c.slug, games.c.title, games.c.excerpt,
             games.c.cover_image, games.c.hero_image, games.c.genres,
             games.c.platforms, games.c.release_date, games.c.release_status,
-            games.c.editorial_score,
+            games.c.rating,
         )
         .where(games.c.publish_status == "published", games.c.id != source["id"], games.c.genres.overlap(source["genres"]))
-        .order_by(games.c.is_featured.desc(), games.c.editorial_score.desc().nullslast(), games.c.title)
+        .order_by(games.c.is_featured.desc(), games.c.rating.desc().nullslast(), games.c.title)
         .limit(limit)
     )
     return [row_dict(row) for row in (await session.execute(statement)).all()]
 
 
-@router.get("/{slug}/comments", response_model=list[GameCommentResponse], dependencies=[Depends(get_current_api_key)])
+@router.get("/{game_identifier}/comments", response_model=list[GameCommentResponse], dependencies=[Depends(get_current_api_key)])
 async def list_comments(
-    slug: str,
+    game_identifier: str,
     limit: int = Query(default=20, ge=1, le=100),
     before: str | None = Query(default=None, max_length=64),
     session=Depends(database),
 ):
     game_id = (await session.execute(sa.select(games.c.id).where(
-        games.c.slug == slug, games.c.publish_status == "published"
+        sa.or_(games.c.slug == game_identifier, games.c.id == game_identifier), games.c.publish_status == "published"
     ))).scalar_one_or_none()
     if game_id is None:
         raise HTTPException(404, "Game not found.")
@@ -103,20 +126,47 @@ async def list_comments(
     return [row_dict(row) for row in (await session.execute(statement)).all()]
 
 
-@router.post("/{slug}/comments", status_code=202, response_model=GameCommentResponse)
+@router.post("/{game_identifier}/comments", status_code=202, response_model=GameCommentResponse)
 async def submit_comment(
-    slug: str,
+    game_identifier: str,
     body: CommentInput,
     _api_key=Depends(get_current_api_key),
     session=Depends(database),
 ):
     game_id = (await session.execute(sa.select(games.c.id).where(
-        games.c.slug == slug, games.c.publish_status == "published"
+        sa.or_(games.c.slug == game_identifier, games.c.id == game_identifier), games.c.publish_status == "published"
     ))).scalar_one_or_none()
     if game_id is None:
         raise HTTPException(404, "Game not found.")
     values = body.model_dump()
     values.update(id=f"gc-{uuid4().hex}", game_id=game_id, moderation_status="pending")
     row = (await session.execute(sa.insert(game_comments).values(**values).returning(game_comments))).one()
+    await session.commit()
+    return row_dict(row)
+
+
+@router.post("/comments/{comment_id}/vote", response_model=GameCommentResponse)
+async def vote_comment(
+    comment_id: str,
+    body: VoteInput,
+    _api_key=Depends(get_current_api_key),
+    session=Depends(database),
+):
+    column = game_comments.c.upvotes if body.vote == "up" else game_comments.c.downvotes
+    row = (await session.execute(
+        sa.update(game_comments)
+        .where(
+            game_comments.c.id == comment_id,
+            game_comments.c.moderation_status == "approved",
+            sa.exists(sa.select(games.c.id).where(
+                games.c.id == game_comments.c.game_id,
+                games.c.publish_status == "published",
+            )),
+        )
+        .values({column.key: column + 1})
+        .returning(game_comments)
+    )).one_or_none()
+    if row is None:
+        raise HTTPException(404, "Comment not found.")
     await session.commit()
     return row_dict(row)

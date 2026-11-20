@@ -22,8 +22,8 @@ from app.api.v1.media.router import router as media_router
 from app.api.v1.query.router import router as query_router
 from app.api.v1.video.router import router as video_gen_router
 from app.blog.router import router as blog_router
-from app.games.admin_router import router as games_admin_router
-from app.games.router import router as games_router
+from app.api.v1.games.admin_router import router as games_admin_router
+from app.api.v1.games.router import router as games_router
 from app.core.auth import get_current_api_key
 
 v1_router = APIRouter(prefix="/api/v1")

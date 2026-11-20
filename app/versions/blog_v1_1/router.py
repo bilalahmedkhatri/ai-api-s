@@ -5,20 +5,20 @@ from dataclasses import dataclass
 from typing import Literal
 
 import sqlalchemy as sa
-from app.blog import service
-from app.blog.asset_library import list_assets
-from app.blog.config import (
+from app.versions.blog_v1_1 import service
+from .asset_library import list_assets
+from .config import (
     APP_KEYS,
     BlogConfigurationError,
     BlogRegistry,
     BlogTarget,
     load_registry,
 )
-from app.blog.database import session_for_app
-from app.blog.http import BlogRoute
-from app.blog.migrations.schema_v3 import REVISION
-from app.blog.profile import profile_data, require_complete_profile
-from app.blog.storage import storage_configuration
+from .database import session_for_app
+from .http import BlogRoute
+from .migrations.schema_v3 import REVISION
+from .profile import profile_data, require_complete_profile
+from .storage import storage_configuration
 from app.db.database import get_db
 from app.models.db_models import User
 from app.services.dashboard import allowed, audit, member, require

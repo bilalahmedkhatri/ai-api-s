@@ -4,9 +4,9 @@ import re
 from datetime import datetime
 from typing import Literal
 
-from app.blog.content import clean_text, safe_url, validate_document
-from app.blog.cover_image import CoverImageInput
-from app.blog.profile import description_text
+from .content import clean_text, safe_url, validate_document
+from .cover_image import CoverImageInput
+from .profile import description_text
 from pydantic import BaseModel, ConfigDict, Field, ValidationInfo, field_validator, model_validator
 
 

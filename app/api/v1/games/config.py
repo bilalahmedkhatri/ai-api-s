@@ -7,8 +7,8 @@ from dotenv import dotenv_values
 from pydantic import SecretStr
 from sqlalchemy.engine import make_url
 
-ENV_FILE = Path(__file__).resolve().parents[2] / ".env"
-DATABASE_VARIABLE = "GAMES_BONDSGAME_DATABASE_URL"
+ENV_FILE = Path(__file__).resolve().parents[4] / ".env"
+DATABASE_VARIABLE = "BLOG_BONDSGAME_DATABASE_URL"
 
 
 class GamesConfigurationError(ValueError):
@@ -39,3 +39,4 @@ def games_database_url(environment=None) -> SecretStr:
     query.pop("charset", None)
     query["ssl"] = ssl
     return SecretStr(parsed.set(drivername="postgresql+asyncpg", query=query).render_as_string())
+

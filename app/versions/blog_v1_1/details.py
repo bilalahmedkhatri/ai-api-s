@@ -4,9 +4,9 @@ import copy
 from urllib.parse import urlsplit
 
 import sqlalchemy as sa
-from app.blog.content import MEDIA_TYPES, document_nodes, safe_url
-from app.blog.schema import blog_assets as assets
-from app.versions.blog_v1_1.contracts import BlogDetails, ImageDetails
+from .content import MEDIA_TYPES, document_nodes, safe_url
+from .schema import blog_assets as assets
+from .contracts import BlogDetails, ImageDetails
 from fastapi import HTTPException
 
 
