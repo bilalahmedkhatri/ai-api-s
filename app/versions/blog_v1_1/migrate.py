@@ -20,8 +20,7 @@ ADD COLUMN blog_details_json JSONB NOT NULL DEFAULT '{}'::jsonb;
 ALTER TABLE public.blog_posts ADD CONSTRAINT ck_blog_posts_details_v11
 CHECK (jsonb_typeof(blog_details_json) = 'object');"""
 
-class BlogMigrationError(RuntimeError):
-    """Credential-free migration refusal."""
+from app.blog.migrate import BlogMigrationError
 
 def current_revision(connection):
     return MigrationContext.configure(

@@ -28,6 +28,7 @@ async def bind_details(db, values, supplied=None, *, uploader_id=None):
         details = {
             "featured_image": previous.get("featured_image"),
             "content_images": previous.get("content_images", []),
+            "seo": previous.get("seo"),
         }
         # Only the server-generated URL field is removed when revalidating saved details.
         details = {
@@ -40,6 +41,7 @@ async def bind_details(db, values, supplied=None, *, uploader_id=None):
                 {k: v for k, v in image.items() if k != "url"}
                 for image in details["content_images"]
             ],
+            "seo": details["seo"],
         }
         details = BlogDetails.model_validate(details).model_dump()
     ids = {node.get("attrs", {}).get("asset_id") for node in nodes} - {None}
@@ -111,8 +113,29 @@ async def bind_details(db, values, supplied=None, *, uploader_id=None):
             image_rows.append((node, row))
     content_ids = {row["id"] for _, row in image_rows}
     if supplied is not None:
-        if content_ids != {image["asset_id"] for image in details["content_images"]}:
+        supplied_ids = {image["asset_id"] for image in details["content_images"]}
+        # Reject spurious asset references — IDs the client claims but that don't exist
+        # in the document. This guards against mismatched or fabricated payloads.
+        spurious = supplied_ids - content_ids
+        if spurious:
             raise HTTPException(422, "Content image details must match the document images.")
+        # Document images the client didn't supply (old posts re-saved via the v1.1 editor
+        # whose frontend couldn't resolve every asset_id) get safe defaults so the save
+        # succeeds instead of blocking the user with a 422 they cannot fix.
+        old = {image["asset_id"]: image for image in details["content_images"]}
+        details["content_images"] = [
+            old.get(
+                row["id"],
+                ImageDetails(
+                    asset_id=row["id"], alt_text=node["attrs"].get("alt", "")
+                ).model_dump(),
+            )
+            for node, row in image_rows
+            if row["id"] in content_ids
+        ]
+        details["content_images"] = list(
+            {image["asset_id"]: image for image in details["content_images"]}.values()
+        )
     else:
         # Legacy posts get safe defaults, without inventing credits or licences.
         old = {image["asset_id"]: image for image in details["content_images"]}

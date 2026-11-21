@@ -8,13 +8,17 @@ import uuid
 from datetime import UTC, datetime
 
 import sqlalchemy as sa
-from . import service as legacy
+from app.blog import service as legacy
 from .details import bind_details
 from .schema import posts
 from fastapi import HTTPException
 from .schema import blog_categories as categories
 from sqlalchemy.exc import IntegrityError
 from app.models.dashboard import AuditLog, Membership
+
+author_snapshot = legacy.author_snapshot
+original_author_snapshot = legacy.original_author_snapshot
+category_for_name = legacy.category_for_name
 
 logger = logging.getLogger(__name__)
 
@@ -95,6 +99,32 @@ def finalize(target, values, cover_url):
     if featured:
         values["metadata_json"]["open_graph"]["image_alt"] = featured["alt_text"]
         values["metadata_json"]["twitter"]["image_alt"] = featured["alt_text"]
+    seo = (values.get("blog_details_json") or {}).get("seo")
+    if seo:
+        if seo.get("seo_title"):
+            values["metadata_json"]["seo_title"] = seo["seo_title"]
+            values["metadata_json"]["open_graph"]["title"] = seo["seo_title"]
+            values["metadata_json"]["twitter"]["title"] = seo["seo_title"]
+        if seo.get("meta_description"):
+            values["metadata_json"]["meta_description"] = seo["meta_description"]
+            values["metadata_json"]["description"] = seo["meta_description"]
+            values["metadata_json"]["open_graph"]["description"] = seo["meta_description"]
+            values["metadata_json"]["twitter"]["description"] = seo["meta_description"]
+        if seo.get("primary_keyword"):
+            values["metadata_json"]["primary_keyword"] = seo["primary_keyword"]
+        if seo.get("secondary_keywords"):
+            values["metadata_json"]["secondary_keywords"] = seo["secondary_keywords"]
+        json_ld = values["metadata_json"].get("json_ld")
+        if json_ld and isinstance(json_ld, dict):
+            all_kw = []
+            if seo.get("primary_keyword"):
+                all_kw.append(seo["primary_keyword"])
+            if seo.get("secondary_keywords"):
+                all_kw.extend(seo["secondary_keywords"])
+            if all_kw:
+                json_ld["keywords"] = ", ".join(all_kw)
+            if seo.get("primary_keyword"):
+                json_ld["about"] = {"@type": "Thing", "name": seo["primary_keyword"]}
 
 
 async def create_post(db, target, body, snapshot, *, creator_membership_id=None, uploader_id=None):

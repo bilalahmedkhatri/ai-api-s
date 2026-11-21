@@ -37,9 +37,17 @@ class ImageDetails(CoverImageInput):
     asset_id: int = Field(gt=0, le=2147483647)
 
 
+class SeoDetails(StrictInput):
+    seo_title: str | None = Field(default=None, max_length=100)
+    meta_description: str | None = Field(default=None, max_length=320)
+    primary_keyword: str | None = Field(default=None, max_length=100)
+    secondary_keywords: list[str] = Field(default_factory=list, max_length=15)
+
+
 class BlogDetails(StrictInput):
     featured_image: ImageDetails | None = None
     content_images: list[ImageDetails] = Field(default_factory=list, max_length=3)
+    seo: SeoDetails | None = None
 
     @model_validator(mode="after")
     def unique_images(self):
