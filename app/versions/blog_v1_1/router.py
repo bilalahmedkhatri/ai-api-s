@@ -16,7 +16,7 @@ from .config import (
 )
 from .database import session_for_app
 from .http import BlogRoute
-from .migrations.schema_v3 import REVISION
+from .migrations.schema_v4 import REVISION
 from .profile import profile_data, require_complete_profile
 from .storage import storage_configuration
 from app.db.database import get_db
@@ -33,6 +33,7 @@ from app.versions.blog_v1_1.contracts import (
     CategoryEnvelope,
     CategoryInput,
     CategoryListResponse,
+    CreatorListResponse,
     ErrorResponse,
     PostCreate,
     PostEnvelope,
@@ -167,8 +168,9 @@ def session_dependency(access, timeout=35):
                 revision = (
                     await session.execute(sa.select(version_table.c.version_num))
                 ).scalar_one_or_none()
-                if revision != REVISION:
+                if revision not in {"blog_0003", REVISION}:
                     raise HTTPException(503, "The selected app needs its blog schema migration.")
+                request.state.blog_revision = revision
                 yield session
 
     return database
@@ -249,6 +251,13 @@ async def settings(scope=Depends(read_access)):
     }
 
 
+@router.get("/apps/{app_key}/creators", response_model=CreatorListResponse)
+async def creators(request: Request, scope=Depends(read_access), db=Depends(read_database)):
+    if scope.membership.role != "admin" or getattr(request.state, "blog_revision", None) != "blog_0004":
+        return {"creators": []}
+    return {"creators": await service.list_creators(db)}
+
+
 @router.get("/apps/{app_key}/categories", response_model=CategoryListResponse)
 async def categories(
     page: int = Query(1, ge=1),
@@ -280,6 +289,7 @@ async def create_category(
 
 @router.get("/apps/{app_key}/posts", response_model=PostListResponse)
 async def posts(
+    request: Request,
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     status: Literal["draft", "published", "archived"] | None = None,
@@ -302,23 +312,46 @@ async def posts(
         search=search,
         ownership=await service.owned_posts(scope.central, scope.key, scope.membership.id),
         admin=scope.membership.role == "admin",
+        attach_creator=getattr(request.state, "blog_revision", None) == "blog_0004",
     )
 
 
 @router.get("/apps/{app_key}/posts/{identifier}", response_model=PostEnvelope)
 async def post(
+    request: Request,
     identifier: int = Path(gt=0, le=2147483647),
     scope=Depends(read_access),
     db=Depends(read_database),
 ):
-    return {"post": await find_owned_post(db, identifier, scope)}
+    return {
+        "post": await find_owned_post(
+            db,
+            identifier,
+            scope,
+            attach_creator=getattr(request.state, "blog_revision", None) == "blog_0004",
+        )
+    }
 
 
 @router.post("/apps/{app_key}/posts", status_code=201, response_model=PostEnvelope)
-async def create_post(body: PostCreate, scope=Depends(create_access), db=Depends(create_database)):
+async def create_post(
+    request: Request, body: PostCreate, scope=Depends(create_access), db=Depends(create_database)
+):
     await publish_permission(scope, None, body.status)
-    snapshot = await service.author_snapshot(scope.central, scope.membership)
-    snapshot = verified_author(snapshot, scope.membership.id)
+    resolved_creator_id = None
+    if body.creator_id is not None:
+        if scope.membership.role != "admin":
+            raise HTTPException(403, "Only admins may assign a creator to a post.")
+        if getattr(request.state, "blog_revision", None) != "blog_0004":
+            raise HTTPException(422, "Creator selection is not enabled for this app.")
+        creator = await service.find_creator(db, body.creator_id)
+        if creator is None:
+            raise HTTPException(422, "The selected creator does not exist.")
+        resolved_creator_id = creator["id"]
+        snapshot = service.creator_snapshot_from_row(creator)
+    else:
+        snapshot = await service.author_snapshot(scope.central, scope.membership)
+        snapshot = verified_author(snapshot, scope.membership.id)
     row = await writes.create_post(
         db,
         scope.target,
@@ -326,6 +359,7 @@ async def create_post(body: PostCreate, scope=Depends(create_access), db=Depends
         snapshot,
         creator_membership_id=scope.membership.id,
         uploader_id=None if scope.membership.role == "admin" else scope.membership.id,
+        creator_id=resolved_creator_id,
     )
     await db.commit()
     recorded = await service.record_audit(
@@ -336,20 +370,34 @@ async def create_post(body: PostCreate, scope=Depends(create_access), db=Depends
 
 @router.patch("/apps/{app_key}/posts/{identifier}", response_model=PostEnvelope)
 async def update_post(
+    request: Request,
     body: PostUpdate,
     identifier: int = Path(gt=0, le=2147483647),
     scope=Depends(update_access),
     db=Depends(update_database),
 ):
-    existing = await find_owned_post(db, identifier, scope)
+    attach_creator = getattr(request.state, "blog_revision", None) == "blog_0004"
+    existing = await find_owned_post(db, identifier, scope, attach_creator=attach_creator)
     if existing["version"] != body.version:
         raise HTTPException(409, "This post changed. Reload it before saving.")
     await publish_permission(scope, existing["status"], body.status)
-    author = await service.original_author_snapshot(scope.central, scope.key, existing)
-    try:
+    resolved_creator_id = None
+    if body.creator_id is not None:
+        if scope.membership.role != "admin":
+            raise HTTPException(403, "Only admins may assign a creator to a post.")
+        if not attach_creator:
+            raise HTTPException(422, "Creator selection is not enabled for this app.")
+        creator = await service.find_creator(db, body.creator_id)
+        if creator is None:
+            raise HTTPException(422, "The selected creator does not exist.")
+        resolved_creator_id = creator["id"]
+        author = service.creator_snapshot_from_row(creator)
+    else:
+        author = await service.original_author_snapshot(scope.central, scope.key, existing)
         if author is not None:
             creator_id = (existing.get("metadata_json") or {}).get("created_by_membership_id")
             author = verified_author(author, creator_id)
+    try:
         row = await writes.update_post(
             db,
             scope.target,
@@ -359,6 +407,8 @@ async def update_post(
             author=author,
             uploader_id=None if scope.membership.role == "admin" else scope.membership.id,
             allow_locale_change=scope.membership.role == "admin",
+            creator_id=resolved_creator_id,
+            attach_creator=attach_creator,
         )
     except HTTPException as exc:
         if exc.status_code == 409:
@@ -413,7 +463,7 @@ async def assets(
     )
 
 
-async def find_owned_post(db, identifier, scope):
+async def find_owned_post(db, identifier, scope, *, attach_creator=False):
     row = (
         (await db.execute(sa.select(v11_posts).where(v11_posts.c.id == identifier)))
         .mappings()
@@ -422,6 +472,7 @@ async def find_owned_post(db, identifier, scope):
     if row is None:
         raise HTTPException(404, "Blog post not found.")
     row = dict(row)
+    await service.attach_creator_ids(db, [row], enabled=attach_creator)
     if scope.membership.role != "admin":
         owner = (row.get("metadata_json") or {}).get("created_by_membership_id")
         if owner is None:

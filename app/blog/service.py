@@ -297,6 +297,53 @@ async def bind_assets(db, document, cover_id):
     return document, rows[cover_id]["public_url"] if cover_id is not None else None
 
 
+# ---------------------------------------------------------------------------
+# Creators table helpers (bondsgame-specific; table lives in the app DB)
+# ---------------------------------------------------------------------------
+
+_CREATORS_COLS = (
+    "id",
+    "slug",
+    "name",
+    "role",
+    "department",
+    "bio",
+    "avatar",
+)
+
+
+async def list_creators(db):
+    """Return a minimal list of all creators for the admin dropdown."""
+    statement = sa.text(
+        "SELECT id, slug, name, role, department, avatar "
+        "FROM creators "
+        "ORDER BY name"
+    )
+    rows = (await db.execute(statement)).mappings().all()
+    return [dict(r) for r in rows]
+
+
+async def find_creator(db, creator_id: int):
+    """Return one creator row or None. Used to validate the supplied id."""
+    statement = sa.text(
+        "SELECT id, slug, name, role, department, bio, avatar "
+        "FROM creators WHERE id = :cid"
+    )
+    row = (await db.execute(statement, {"cid": creator_id})).mappings().one_or_none()
+    return dict(row) if row else None
+
+
+def creator_snapshot_from_row(creator: dict) -> dict:
+    """Convert a creators row to the author_* column values blog_posts expects."""
+    return {
+        "author_name": (creator.get("name") or "").strip() or "Unknown",
+        "author_designation": (creator.get("role") or "").strip() or None,
+        "author_description": (creator.get("bio") or "").strip() or None,
+        "author_avatar_url": (creator.get("avatar") or "").strip() or None,
+        "creator_id": creator["id"],
+    }
+
+
 async def author_snapshot(central, membership):
     owner = await central.get(User, membership.user_id)
     name = ((owner.name or "").strip() if owner else "") or membership.name.strip()
@@ -380,7 +427,7 @@ def finalize(target, values, cover_url):
     return values
 
 
-async def create_post(db, target, body, snapshot, *, creator_membership_id=None):
+async def create_post(db, target, body, snapshot, *, creator_membership_id=None, creator_id=None):
     values = body.model_dump(exclude_unset=True)
     cover_details = values.pop("cover_image", None)
     name = values.pop("category_name", None)
@@ -398,6 +445,10 @@ async def create_post(db, target, body, snapshot, *, creator_membership_id=None)
         db, values["content_json"], values["cover_asset_id"]
     )
     values.update(snapshot)
+    # If a validated creator_id was supplied (admin override), overwrite the
+    # membership snapshot with the creator row data and persist the FK.
+    if creator_id is not None:
+        values["creator_id"] = creator_id
     now = utcnow()
     values.update(
         version=1, content_schema_version=1, created_at=now, updated_at=now, published_at=None
@@ -427,7 +478,7 @@ async def create_post(db, target, body, snapshot, *, creator_membership_id=None)
 
 
 async def update_post(
-    db, target, identifier, body, existing, *, author=None, allow_locale_change=False
+    db, target, identifier, body, existing, *, author=None, allow_locale_change=False, creator_id=None
 ):
     if existing["version"] != body.version:
         raise HTTPException(409, "This post changed. Reload it before saving.")
@@ -444,6 +495,9 @@ async def update_post(
     values = {**existing, **changes}
     if author is not None:
         values.update(author)
+    # Admin-supplied creator_id override: persist FK and sync snapshot columns.
+    if creator_id is not None:
+        values["creator_id"] = creator_id
     apply_cover_details(values, cover_details)
     if name is not None or "category_id" in changes:
         values["category_id"] = await category_id(db, {**changes, "category_name": name})

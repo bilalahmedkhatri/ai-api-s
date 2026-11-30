@@ -99,6 +99,7 @@ class PostFields(StrictInput):
     content_json: dict | None = None
     blog_details: BlogDetails | None = None
     status: Literal["draft", "published", "archived"] | None = None
+    creator_id: int | None = Field(default=None, gt=0, le=2147483647)
 
     @field_validator("title", "category_name")
     @classmethod
@@ -233,6 +234,7 @@ class PostResponse(StrictInput):
     author_designation: str | None = None
     author_avatar_url: str | None = None
     author_description: str | None = None
+    creator_id: int | None = None
     cover_asset_id: int | None = None
     status: Literal["draft", "published", "archived"]
     version: int
@@ -337,3 +339,16 @@ class AvatarUploadResponse(StrictInput):
     )
     url: str
     upload_token: str
+
+
+class CreatorResponse(StrictInput):
+    id: int
+    slug: str
+    name: str
+    role: str
+    department: str | None = None
+    avatar: str | None = None
+
+
+class CreatorListResponse(StrictInput):
+    creators: list[CreatorResponse]

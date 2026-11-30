@@ -19,8 +19,33 @@ from app.models.dashboard import AuditLog, Membership
 author_snapshot = legacy.author_snapshot
 original_author_snapshot = legacy.original_author_snapshot
 category_for_name = legacy.category_for_name
+list_creators = legacy.list_creators
+find_creator = legacy.find_creator
+creator_snapshot_from_row = legacy.creator_snapshot_from_row
 
 logger = logging.getLogger(__name__)
+
+
+async def set_post_creator_id(db, post_id: int, creator_id: int):
+    await db.execute(
+        sa.text("UPDATE blog_posts SET creator_id = :cid WHERE id = :pid"),
+        {"cid": creator_id, "pid": post_id},
+    )
+
+
+async def attach_creator_ids(db, rows: list[dict], *, enabled: bool = False):
+    if not rows or not enabled:
+        return
+    ids = [row["id"] for row in rows]
+    stmt = sa.text("SELECT id, creator_id FROM blog_posts WHERE id IN :ids").bindparams(
+        sa.bindparam("ids", expanding=True)
+    )
+    mapping = {
+        r["id"]: r["creator_id"]
+        for r in (await db.execute(stmt, {"ids": ids})).mappings().all()
+    }
+    for row in rows:
+        row["creator_id"] = mapping.get(row["id"])
 
 def utcnow():
     return datetime.now(UTC)
@@ -127,8 +152,10 @@ def finalize(target, values, cover_url):
                 json_ld["about"] = {"@type": "Thing", "name": seo["primary_keyword"]}
 
 
-async def create_post(db, target, body, snapshot, *, creator_membership_id=None, uploader_id=None):
-    values = body.model_dump(exclude_unset=True, exclude={"blog_details"})
+async def create_post(
+    db, target, body, snapshot, *, creator_membership_id=None, uploader_id=None, creator_id=None
+):
+    values = body.model_dump(exclude_unset=True, exclude={"blog_details", "creator_id"})
     cover_details = values.pop("cover_image", None)
     name = values.pop("category_name", None)
     values["category_id"] = await legacy.category_id(db, {**values, "category_name": name})
@@ -145,6 +172,7 @@ async def create_post(db, target, body, snapshot, *, creator_membership_id=None,
         values["metadata_json"]["created_by_membership_id"] = creator_membership_id
     cover_url = await prepare_details(db, values, body, uploader_id)
     values.update(snapshot)
+    values.pop("creator_id", None)
     now = legacy.utcnow()
     values.update(
         version=1, content_schema_version=1, created_at=now, updated_at=now, published_at=None
@@ -160,7 +188,11 @@ async def create_post(db, target, body, snapshot, *, creator_membership_id=None,
                     .mappings()
                     .one()
                 )
-            return dict(row)
+            result = dict(row)
+            if creator_id is not None:
+                await set_post_creator_id(db, result["id"], creator_id)
+                result["creator_id"] = creator_id
+            return result
         except IntegrityError:
             if not (
                 await db.execute(
@@ -183,10 +215,14 @@ async def update_post(
     author=None,
     uploader_id=None,
     allow_locale_change=False,
+    creator_id=None,
+    attach_creator=False,
 ):
     if existing["version"] != body.version:
         raise HTTPException(409, "This post changed. Reload it before saving.")
-    changes = body.model_dump(exclude_unset=True, exclude={"version", "blog_details"})
+    changes = body.model_dump(
+        exclude_unset=True, exclude={"version", "blog_details", "creator_id"}
+    )
     cover_details = changes.pop("cover_image", ...)
     name = changes.pop("category_name", None)
     if (
@@ -197,8 +233,9 @@ async def update_post(
     ):
         raise HTTPException(409, "A previously published post's locale cannot be changed.")
     values = {**existing, **changes}
+    values.pop("creator_id", None)
     if author is not None:
-        values.update(author)
+        values.update({k: v for k, v in author.items() if k != "creator_id"})
     legacy.apply_cover_details(values, cover_details)
     if name is not None or "category_id" in changes:
         values["category_id"] = await legacy.category_id(db, {**changes, "category_name": name})
@@ -232,7 +269,13 @@ async def update_post(
                 )
             if row is None:
                 raise HTTPException(409, "This post changed. Reload it before saving.")
-            return dict(row)
+            result = dict(row)
+            if creator_id is not None:
+                await set_post_creator_id(db, result["id"], creator_id)
+                result["creator_id"] = creator_id
+            else:
+                await attach_creator_ids(db, [result], enabled=attach_creator)
+            return result
         except IntegrityError:
             if stable_slug and values["locale"] != existing["locale"]:
                 raise HTTPException(
@@ -254,7 +297,16 @@ async def update_post(
     raise HTTPException(409, "Post slug could not be allocated. Retry the operation.")
 
 async def list_posts(
-    db, *, page=1, page_size=20, status=None, locale=None, search=None, ownership=None, admin=True
+    db,
+    *,
+    page=1,
+    page_size=20,
+    status=None,
+    locale=None,
+    search=None,
+    ownership=None,
+    admin=True,
+    attach_creator=False,
 ):
     conditions = []
     if status:
@@ -292,6 +344,7 @@ async def list_posts(
         .limit(page_size)
     )
     items = [dict(row) for row in (await db.execute(statement)).mappings().all()]
+    await attach_creator_ids(db, items, enabled=attach_creator)
     return {
         "items": items,
         "total": counts["filtered"],

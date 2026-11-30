@@ -73,6 +73,10 @@ class PostFields(StrictInput):
     cover_image: CoverImageInput | None = None
     content_json: dict | None = None
     status: Literal["draft", "published", "archived"] | None = None
+    # Admin-only: link the post to an existing creators row.
+    # The router validates that the caller is admin and the creator exists
+    # before passing this value to the service layer.
+    creator_id: int | None = Field(default=None, gt=0, le=2147483647)
 
     @field_validator("title", "category_name")
     @classmethod
