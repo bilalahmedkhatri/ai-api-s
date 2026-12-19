@@ -10,8 +10,8 @@ REVISION = "blog_0004"
 # were added directly to the bondsgame DB outside the migration chain.
 # This schema_v4 adds the column to the SQLAlchemy table definition so the ORM
 # can read and write it. No DDL migration is emitted for bondsgame; for any new
-# app DB that hasn't had the column added yet, run the companion migration
-# versions/b004_creator_id.py before switching REVISION to blog_0004.
+# app DB that hasn't had the column added yet, use the explicit per-app
+# app.versions.blog_v1_1.creator_migrate CLI after its V1.1 details migration.
 
 
 def build_metadata(schema=None):

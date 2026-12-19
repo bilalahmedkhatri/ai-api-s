@@ -1,7 +1,6 @@
 """V1.1 writes use an additive column while reusing V1 business rules."""
 
 import contextlib
-import copy
 import logging
 import unicodedata
 import uuid
@@ -9,12 +8,14 @@ from datetime import UTC, datetime
 
 import sqlalchemy as sa
 from app.blog import service as legacy
-from .details import bind_details
-from .schema import posts
+from app.models.dashboard import AuditLog
+from app.services.dashboard import audit
 from fastapi import HTTPException
-from .schema import blog_categories as categories
 from sqlalchemy.exc import IntegrityError
-from app.models.dashboard import AuditLog, Membership
+
+from .details import bind_details
+from .schema import blog_categories as categories
+from .schema import posts
 
 author_snapshot = legacy.author_snapshot
 original_author_snapshot = legacy.original_author_snapshot

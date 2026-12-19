@@ -51,7 +51,7 @@ def diagnose_schema(connection):
         "ready": False,
         "problems": [],
     }
-    if revision != BASE_REVISION:
+    if revision not in {BASE_REVISION, "blog_0004"}:
         report["problems"].append("base_revision")
     if not report["blog_posts_exists"]:
         report["problems"].append("blog_posts_missing")
@@ -88,7 +88,7 @@ def diagnose_schema(connection):
 
 def verify_schema(connection):
     schema = "public" if connection.dialect.name == "postgresql" else None
-    if current_revision(connection) != BASE_REVISION:
+    if current_revision(connection) not in {BASE_REVISION, "blog_0004"}:
         raise BlogMigrationError("V1.1 requires the existing blog_0003 base schema.")
     inspector = sa.inspect(connection)
     column = next(
@@ -108,7 +108,7 @@ def verify_schema(connection):
         for item in inspector.get_check_constraints("blog_posts", schema=schema)
     ):
         raise BlogMigrationError("V1.1 details validation constraint is missing.")
-    return {"base_revision": BASE_REVISION, "extension": "blog_v1_1", "column": COLUMN}
+    return {"base_revision": current_revision(connection), "extension": "blog_v1_1", "column": COLUMN}
 
 
 def upgrade_schema(connection):

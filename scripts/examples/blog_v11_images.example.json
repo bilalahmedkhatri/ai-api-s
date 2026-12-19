@@ -1,0 +1,25 @@
+{
+  "app_key": "ailettergen",
+  "post_id": null,
+  "creator_id": 1,
+  "title": "My article title",
+  "locale": "en",
+  "status": "draft",
+  "excerpt": "A short summary of this article.",
+  "uploads": {
+    "cover": {"path": "images/cover.jpg"},
+    "inline": {"path": "images/article.jpg"}
+  },
+  "content_json": {
+    "type": "doc",
+    "content": [
+      {"type": "paragraph", "content": [{"type": "text", "text": "Your article text goes here."}]},
+      {"type": "customImage", "attrs": {"asset_id": "$inline", "alt": "Describe the article image"}}
+    ]
+  },
+  "blog_details": {
+    "featured_image": {"asset_id": "$cover", "alt_text": "Describe the cover image"},
+    "content_images": [{"asset_id": "$inline", "alt_text": "Describe the article image"}],
+    "seo": {"seo_title": "My article title", "meta_description": "A short summary of this article."}
+  }
+}

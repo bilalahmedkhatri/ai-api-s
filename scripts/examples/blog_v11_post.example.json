@@ -1,0 +1,31 @@
+{
+  "app_key": "ailettergen",
+  "post_id": null,
+  "creator_id": null,
+  "uploads": {},
+  "title": "V1.1 API test draft",
+  "locale": "en",
+  "status": "draft",
+  "excerpt": "A draft created to check the V1.1 blog API.",
+  "content_json": {
+    "type": "doc",
+    "content": [
+      {
+        "type": "paragraph",
+        "content": [
+          { "type": "text", "text": "This article is a V1.1 API test draft." }
+        ]
+      }
+    ]
+  },
+  "blog_details": {
+    "featured_image": null,
+    "content_images": [],
+    "seo": {
+      "seo_title": "V1.1 API test draft",
+      "meta_description": "A draft created to check the V1.1 blog API.",
+      "primary_keyword": "API test",
+      "secondary_keywords": []
+    }
+  }
+}

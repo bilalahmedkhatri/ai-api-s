@@ -111,6 +111,18 @@ async def bind_details(db, values, supplied=None, *, uploader_id=None):
             )
         if node in images:
             image_rows.append((node, row))
+    # A featured image is cover-only, even when a client repeats it inline.
+    cover_nodes = {id(node) for node, row in image_rows if row["id"] == cover}
+
+    def remove_cover(node):
+        if "content" in node:
+            node["content"] = [child for child in node["content"] if id(child) not in cover_nodes]
+            for child in node["content"]:
+                remove_cover(child)
+
+    remove_cover(document)
+    image_rows = [(node, row) for node, row in image_rows if row["id"] != cover]
+    details["content_images"] = [image for image in details["content_images"] if image["asset_id"] != cover]
     content_ids = {row["id"] for _, row in image_rows}
     if supplied is not None:
         supplied_ids = {image["asset_id"] for image in details["content_images"]}

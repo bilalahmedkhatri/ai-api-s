@@ -1,5 +1,27 @@
 # Blog API V1.1
 
+## Optional creator selection
+
+The explicit per-app `python -m app.versions.blog_v1_1.creator_migrate --app
+ailettergen --action upgrade --seed-post 13` command adds the app-local creators
+table, nullable `blog_posts.creator_id` foreign key with ON DELETE RESTRICT, and
+lookup index, then advances the marker to `blog_0004`. It requires the V1.1 details
+column and takes no action on other apps. Existing post/category/asset row
+fingerprints must remain unchanged for the transaction to commit. `--seed-post`
+optionally copies one existing author snapshot into a selectable profile; it does
+not attach a creator to old posts. Repeating it reuses the same profile.
+
+Run `--action verify` for a separate read-only verification. Creator selection is
+admin-only through `/apps/{app_key}/creators` and the post `creator_id` field.
+No schema migration runs at startup/request. V1 and V1.1 handlers accept both
+`blog_0003` and `blog_0004`; the original base migration CLI still targets its
+original schema and must not be used to repair an extended database.
+
+AILetterGen was upgraded explicitly to `blog_0004`; creator 1 was seeded from the
+existing author snapshot of draft 13. Publication and image tests used disposable
+databases and fake storage; configured PostgreSQL FK/assignment checks rolled back.
+No draft was published during this creator rollout.
+
 Backend only. Existing `/api/v1/dashboard/blog` handlers and schema marker remain
 unchanged. V1.1 uses the same server under `/api/v1.1/dashboard/blog`.
 
@@ -7,8 +29,9 @@ unchanged. V1.1 uses the same server under `/api/v1.1/dashboard/blog`.
 
 V1.1 requires the additive `blog_posts.blog_details_json` column: PostgreSQL JSONB,
 non-null, default `{}`, with an object-type check. Existing rows retain all their
-data and receive the empty default. The existing `blog_0003` marker is deliberately
-preserved because V1 checks that exact marker on each request.
+data and receive the empty default. The details-only migration preserves the
+`blog_0003` marker; the separate optional creator migration advances it to
+`blog_0004`. Both markers are accepted by the existing request handlers.
 
 No migration runs at startup or in request handlers. These commands are operator
 actions, one selected app at a time:

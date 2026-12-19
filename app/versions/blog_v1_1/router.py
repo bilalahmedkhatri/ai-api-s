@@ -393,8 +393,9 @@ async def update_post(
         resolved_creator_id = creator["id"]
         author = service.creator_snapshot_from_row(creator)
     else:
-        author = await service.original_author_snapshot(scope.central, scope.key, existing)
-        if author is not None:
+        linked_creator = await service.find_creator(db, existing["creator_id"]) if existing.get("creator_id") else None
+        author = service.creator_snapshot_from_row(linked_creator) if linked_creator else await service.original_author_snapshot(scope.central, scope.key, existing)
+        if author is not None and linked_creator is None:
             creator_id = (existing.get("metadata_json") or {}).get("created_by_membership_id")
             author = verified_author(author, creator_id)
     try:

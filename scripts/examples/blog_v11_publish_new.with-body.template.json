@@ -1,0 +1,92 @@
+{
+  "app_key": "ailettergen",
+  "post_id": null,
+  "creator_id": 1,
+  "title": "Your article title",
+  "locale": "en",
+  "status": "published",
+  "excerpt": "Write a short summary of your article here.",
+  "category_name": "Career Advice",
+  "uploads": {
+    "cover": {
+      "path": "C:/path/to/cover.jpg"
+    },
+    "body1": {
+      "path": "C:/path/to/body-image.jpg"
+    }
+  },
+  "content_json": {
+    "type": "doc",
+    "content": [
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Write your article introduction here."
+          }
+        ]
+      },
+      {
+        "type": "customImage",
+        "attrs": {
+          "asset_id": "$body1",
+          "alt": "Describe the body image"
+        }
+      },
+      {
+        "type": "heading",
+        "attrs": {
+          "level": 2
+        },
+        "content": [
+          {
+            "type": "text",
+            "text": "Your section heading"
+          }
+        ]
+      },
+      {
+        "type": "paragraph",
+        "content": [
+          {
+            "type": "text",
+            "text": "Write the rest of your article here. Add more Tiptap nodes as needed."
+          }
+        ]
+      }
+    ]
+  },
+  "blog_details": {
+    "featured_image": {
+      "asset_id": "$cover",
+      "alt_text": "Describe the cover image",
+      "attribution": {
+        "credit": "",
+        "sourceUrl": "",
+        "license": "",
+        "licenseUrl": ""
+      }
+    },
+    "content_images": [
+      {
+        "asset_id": "$body1",
+        "alt_text": "Describe the body image",
+        "attribution": {
+          "credit": "",
+          "sourceUrl": "",
+          "license": "",
+          "licenseUrl": ""
+        }
+      }
+    ],
+    "seo": {
+      "seo_title": "Your SEO title",
+      "meta_description": "Write your search engine description here.",
+      "primary_keyword": "your primary keyword",
+      "secondary_keywords": [
+        "related keyword"
+      ]
+    }
+  }
+}
