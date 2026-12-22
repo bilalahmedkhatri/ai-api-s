@@ -274,5 +274,6 @@ logs/
 Thumbs.db
 Desktop.ini
 /docs/*
-tests/
+/tests/*
+!/tests/test_blog_creator_profiles.py
 /scripts/.blog-receipts/

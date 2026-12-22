@@ -352,3 +352,41 @@ class CreatorResponse(StrictInput):
 
 class CreatorListResponse(StrictInput):
     creators: list[CreatorResponse]
+
+
+class CreatorProfileInput(StrictInput):
+    name: str = Field(min_length=1, max_length=160)
+    role: str = Field(min_length=1, max_length=160)
+    department: str | None = Field(default=None, max_length=160)
+    bio: str | None = Field(default=None, max_length=2000)
+    avatar_url: str | None = Field(default=None, max_length=2048)
+    avatar_upload_token: str | None = Field(default=None, max_length=4096)
+
+    @field_validator("name", "role")
+    @classmethod
+    def plain_required(cls, value):
+        return clean_text(value, 160)
+
+    @field_validator("department")
+    @classmethod
+    def plain_department(cls, value):
+        return clean_text(value, 160, empty=True) or None if value is not None else None
+
+    @field_validator("bio")
+    @classmethod
+    def biography(cls, value):
+        return description_text(value) or None if value is not None else None
+
+    @field_validator("avatar_url")
+    @classmethod
+    def avatar(cls, value):
+        return safe_url(value) if value else None
+
+
+class CreatorProfileResponse(CreatorResponse):
+    bio: str | None = None
+
+
+class CreatorEnvelope(StrictInput):
+    creator: CreatorProfileResponse
+    audit_recorded: bool | None = None

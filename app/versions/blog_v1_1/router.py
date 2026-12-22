@@ -6,6 +6,7 @@ from typing import Literal
 
 import sqlalchemy as sa
 from app.versions.blog_v1_1 import service
+from app.versions.blog_v1_1.creator_profiles import save_creator
 from .asset_library import list_assets
 from .config import (
     APP_KEYS,
@@ -34,6 +35,8 @@ from app.versions.blog_v1_1.contracts import (
     CategoryInput,
     CategoryListResponse,
     CreatorListResponse,
+    CreatorEnvelope,
+    CreatorProfileInput,
     ErrorResponse,
     PostCreate,
     PostEnvelope,
@@ -70,7 +73,9 @@ class BlogV11Route(BlogRoute):
             permissions = ["page:blog-editor"]
         else:
             permissions = ["page:blog-editor", "component:blog.app.{app_key}"]
-            if operation == "POST" and path.endswith("/categories"):
+            if "/creators" in path and (operation != "GET" or "{identifier}" in path):
+                permissions.append("role:admin")
+            elif operation == "POST" and path.endswith("/categories"):
                 permissions.append("component:blog.create OR component:blog.update")
             elif operation == "POST" and path.endswith("/posts"):
                 permissions.append("component:blog.create")
@@ -182,6 +187,15 @@ update_database = session_dependency(update_access)
 category_database = session_dependency(category_access)
 
 
+async def creator_admin_access(scope=Depends(read_access)):
+    if scope.membership.role != "admin":
+        raise HTTPException(403, "Only admins may manage creator profiles.")
+    return scope
+
+
+creator_database = session_dependency(creator_admin_access)
+
+
 async def publish_permission(scope, existing_status, requested_status):
     if existing_status == "published" or requested_status == "published":
         scope.permissions.require("component", "blog.publish")
@@ -256,6 +270,63 @@ async def creators(request: Request, scope=Depends(read_access), db=Depends(read
     if scope.membership.role != "admin" or getattr(request.state, "blog_revision", None) != "blog_0004":
         return {"creators": []}
     return {"creators": await service.list_creators(db)}
+
+
+def require_creator_schema(request):
+    if getattr(request.state, "blog_revision", None) != "blog_0004":
+        raise HTTPException(503, "The selected app needs its creator schema migration.")
+
+
+@router.get("/apps/{app_key}/creators/{identifier}", response_model=CreatorEnvelope)
+async def creator_profile(
+    request: Request,
+    identifier: int = Path(gt=0, le=2147483647),
+    scope=Depends(creator_admin_access),
+    db=Depends(creator_database),
+):
+    require_creator_schema(request)
+    creator = await service.find_creator(db, identifier)
+    if creator is None:
+        raise HTTPException(404, "Creator profile not found.")
+    return {"creator": creator, "audit_recorded": None}
+
+
+async def write_creator(request, body, scope, db, identifier=None):
+    require_creator_schema(request)
+    if "avatar_upload_token" in body.model_fields_set and not body.avatar_url:
+        raise HTTPException(422, "Provide the uploaded avatar URL with its receipt.")
+    if body.avatar_url:
+        # Uploads remain tied to the acting admin's verified session receipt.
+        verify_avatar(body.avatar_url, body.avatar_upload_token, scope.membership.id)
+    creator = await save_creator(db, body, identifier)
+    await db.commit()
+    recorded = await service.record_audit(
+        scope.central, scope.membership,
+        "BLOG_CREATOR_CREATE" if identifier is None else "BLOG_CREATOR_UPDATE",
+        f"{scope.key}:creator:{creator['id']}",
+    )
+    return {"creator": creator, "audit_recorded": recorded}
+
+
+@router.post("/apps/{app_key}/creators", status_code=201, response_model=CreatorEnvelope)
+async def create_creator_profile(
+    request: Request,
+    body: CreatorProfileInput,
+    scope=Depends(creator_admin_access),
+    db=Depends(creator_database),
+):
+    return await write_creator(request, body, scope, db)
+
+
+@router.patch("/apps/{app_key}/creators/{identifier}", response_model=CreatorEnvelope)
+async def update_creator_profile(
+    request: Request,
+    body: CreatorProfileInput,
+    identifier: int = Path(gt=0, le=2147483647),
+    scope=Depends(creator_admin_access),
+    db=Depends(creator_database),
+):
+    return await write_creator(request, body, scope, db, identifier)
 
 
 @router.get("/apps/{app_key}/categories", response_model=CategoryListResponse)
