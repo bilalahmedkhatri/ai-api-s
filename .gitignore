@@ -277,3 +277,5 @@ Desktop.ini
 /tests/*
 !/tests/test_blog_creator_profiles.py
 /scripts/.blog-receipts/
+/script/blog_publish_v2_automate/.receipts/
+/script/blog_publish_v2_automate/*.key

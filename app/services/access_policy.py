@@ -3,9 +3,11 @@
 from sqlalchemy import select
 
 from app.models.dashboard import Membership, Permission
+from app.blog_automation.policy import OPERATIONS as BLOG_AUTOMATION_OPERATIONS
 
 # Explicit templates: adding a router does not silently grant a new capability.
 APP_OPERATIONS = {
+    **BLOG_AUTOMATION_OPERATIONS,
     "GET /api/v1/audio/models": "read",
     "GET /api/v1/audio/voices": "read",
     # GET can synthesize provider audio on a cache miss; it is a create capability.

@@ -118,7 +118,7 @@ def execute(client, root, app, post_id, template, files, state_path):
                 uploaded = reply(client.post(
                     f"{selected}/assets", params={"filename": local.name, "title": title},
                     headers={"Content-Type": mime, "Idempotency-Key": receipt["token"]},
-                    content=data, timeout=155,
+                    content=data, timeout=httpx.Timeout(max(155, timeout), connect=10),
                 ))
                 receipt["asset_id"] = uploaded["asset"]["id"]
                 save()
@@ -151,7 +151,8 @@ def execute(client, root, app, post_id, template, files, state_path):
 
 
 def run(args, token):
-    with httpx.Client(timeout=40, follow_redirects=False, headers={
+    timeout = getattr(args, "timeout", 120)
+    with httpx.Client(timeout=httpx.Timeout(timeout, connect=10), follow_redirects=False, headers={
         "Authorization": f"Bearer {token}", "Origin": args.origin, "Accept": "application/json",
     }) as client:
         if args.list_creators:

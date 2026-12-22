@@ -9,6 +9,8 @@ from contextlib import asynccontextmanager
 import sentry_sdk
 import uvicorn
 from app.api.v1.router import v1_router
+from app.blog_automation.router import AutomationHeaders
+from app.blog_automation.router import router as blog_automation_router
 from app.blog.connections import BlogEngines
 from app.core.app_cors import AppCORSMiddleware
 from app.core.config import settings
@@ -92,6 +94,7 @@ app.add_middleware(
 app.add_middleware(AppCORSMiddleware)
 app.add_middleware(RequestIDMiddleware)
 app.add_middleware(BlogV11Middleware)
+app.add_middleware(AutomationHeaders)
 
 app.state.limiter = limiter
 app.add_exception_handler(RateLimitExceeded, _rate_limit_exceeded_handler)
@@ -120,6 +123,7 @@ async def validation_exception_handler(request: Request, exc: RequestValidationE
 
 
 app.include_router(v1_router)
+app.include_router(blog_automation_router)
 app.include_router(blog_v1_1_router, prefix="/api/v1.1")
 
 

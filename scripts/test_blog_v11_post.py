@@ -28,8 +28,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from app.versions.blog_v1_1.config import APP_KEYS
 from scripts.blog_v11_flow import load_article, run
 
-# Filled by --store-token. Windows DPAPI binds this ciphertext to your user account.
-ENCRYPTED_TOKEN = "AQAAANCMnd8BFdERjHoAwE/Cl+sBAAAAGaqAqvWeO0yw/I0jjgGF6wAAAAACAAAAAAAQZgAAAAEAACAAAAC1b824TmSxGO4kujx3r6hm2BtilJi0DUwDyCytaWobPAAAAAAOgAAAAAIAACAAAADivgkcnZLGBjajlDY1pNtZ9oMrHPhOrwdqYpgXuVzVVFAAAAAR5F48t4w+YmtkpxeHfhwhaVmd1N/B2O8gcRfM4+eXWKFXkaAFTQm7b2XYUPiOvMaimtqLYRVGZuWKaiwAFFQ1KqGrn1bGboCc9Mw9cSU98UAAAAC12aRVGTB6o26St9dssziTldIrJCbq10snOZpakNW1TYTGPuXutQKPHjUdL5yqqpOXFh69VS4X+I5vpPIkerKf"
+# Paste a plain token here, then run this script to encrypt it in place with Windows DPAPI.
+ENCRYPTED_TOKEN = "AQAAANCMnd8BFdERjHoAwE/Cl+sBAAAAGaqAqvWeO0yw/I0jjgGF6wAAAAACAAAAAAAQZgAAAAEAACAAAAC7DaQXlUhnHJimbqYY8V7dDf4kBQEu4YHQTT0QGwOelAAAAAAOgAAAAAIAACAAAAA9Jf1X9EGZLR3GWIlo65lCU39CGOu+jSmMh5MLvuXYEVAAAACeucQRZu4RZTm7yiEaGajzJOMCJFU8jCLG9I979D6DG+mrYusJK1tJGhQ/IxKJ5gM3O85MW40DzfgTjKiA4TQMaShdWaATcfswF3n4z6QdWkAAAAABeZGAQjc2pibQdFR0yoXruYo73dh3N115Eg9yZe3XW1dxuFXkWIqgQFlqhH36nGg26QECgY2W6JNckz9gDCKX"
 
 
 class DataBlob(ctypes.Structure):
@@ -59,8 +59,9 @@ def dpapi(data: bytes, *, decrypt: bool) -> bytes:
         local_free(output_blob.pbData)
 
 
-def store_token() -> None:
-    token = getpass.getpass("Paste dashboard session token (hidden): ").strip()
+def store_token(token: str | None = None) -> None:
+    global ENCRYPTED_TOKEN
+    token = (getpass.getpass("Paste dashboard session token (hidden): ") if token is None else token).strip()
     if not token:
         raise ValueError("A non-empty session token is required.")
     # Browser storage shows a Base64-encoded JSON string, while the API needs
@@ -75,7 +76,7 @@ def store_token() -> None:
     script = Path(__file__)
     source = script.read_text(encoding="utf-8")
     updated, count = re.subn(
-        r'^ENCRYPTED_TOKEN = "[A-Za-z0-9+/=]*"$',
+        r'^ENCRYPTED_TOKEN = [^\r\n]+$',
         f'ENCRYPTED_TOKEN = "{ciphertext}"',
         source,
         count=1,
@@ -84,6 +85,7 @@ def store_token() -> None:
     if count != 1:
         raise RuntimeError("Could not locate the encrypted-token slot in this script.")
     script.write_text(updated, encoding="utf-8")
+    ENCRYPTED_TOKEN = ciphertext
     print("Encrypted token saved in this script for the current Windows user.")
 
 
@@ -104,11 +106,18 @@ def main() -> int:
     parser.add_argument("--dry-run", action="store_true", help="Validate and print; do not send")
     parser.add_argument("--store-token", action="store_true", help="Encrypt a token into this script")
     parser.add_argument("--list-creators", choices=APP_KEYS, help="Read available author profiles for one app")
+    parser.add_argument("--timeout", type=float, default=120, help="API response timeout in seconds (default: 120)")
     args = parser.parse_args()
+    if not 0 < args.timeout < float("inf"):
+        parser.error("--timeout must be a positive finite number.")
 
     if args.store_token:
         store_token()
         return 0
+    if ENCRYPTED_TOKEN and not ENCRYPTED_TOKEN.startswith("AQAAANCMnd8BFdERjHoAwE/Cl+s"):
+        store_token(ENCRYPTED_TOKEN)
+        if args.list_creators is None and args.payload is None:
+            return 0
     if args.list_creators is None and args.payload is None:
         parser.error("--payload or --list-creators is required.")
     if args.list_creators and args.payload:
@@ -140,6 +149,12 @@ def main() -> int:
 if __name__ == "__main__":
     try:
         raise SystemExit(main())
+    except httpx.TimeoutException as error:
+        request = error.request
+        print(json.dumps({"error": type(error).__name__,
+                          "request": f"{request.method} {request.url.scheme}://{request.url.netloc.decode()}{request.url.path}",
+                          "hint": "Backend response timed out. Check the local receipt before retrying a write; --timeout controls API response waits."}))
+        raise SystemExit(1) from None
     except (ValueError, OSError, httpx.HTTPError) as error:
         print(json.dumps({"error": str(error), "hint": "Check the post and local receipt before retrying a write."}))
         raise SystemExit(1) from None

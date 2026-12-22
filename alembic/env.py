@@ -11,6 +11,7 @@ from alembic import context
 from app.core.config import settings
 import app.models.dashboard  # noqa: F401
 from app.models.db_models import Base  # noqa: F401 - registers all ORM models
+from app.blog_automation.models import metadata as blog_automation_metadata
 
 # this is the Alembic Config object, which provides
 # access to the values within the .ini file in use.
@@ -22,7 +23,7 @@ if config.config_file_name is not None:
     fileConfig(config.config_file_name)
 
 # Autogenerate reads this to detect schema changes against our ORM models.
-target_metadata = Base.metadata
+target_metadata = [Base.metadata, blog_automation_metadata]
 
 # Override the URL from alembic.ini with our app's single source of truth.
 config.set_main_option("sqlalchemy.url", settings.database_url)
