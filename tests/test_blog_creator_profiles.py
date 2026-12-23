@@ -134,3 +134,128 @@ async def test_creator_routes_do_not_migrate_older_apps(v11, dashboard):
             assert result.status_code == 503, result.text
     with engines["azeemlab"].connect() as connection:
         assert "creators" not in sa.inspect(connection).get_table_names()
+
+
+
+@pytest.mark.asyncio
+async def test_optional_creator_fields_preserve_existing_socials(creator_apps, dashboard):
+    import json
+    from app.versions.blog_v1_1.creator_profiles import creators
+    _, _, headers = dashboard
+    original = {"twitter": "https://x.com/original", "emailDesk": "mailto:editor@example.test", "legacy": {"preserve": True}}
+    with creator_apps["azeemlab"].begin() as connection:
+        connection.execute(creators.update().where(creators.c.id == 1).values(socials=json.dumps(original), verified=True))
+    url = BASE + "/apps/azeemlab/creators/1"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        before = (await client.get(url, headers=headers)).json()["creator"]
+        assert before["verified"] is True
+        assert before["socials"]["emailDesk"] == original["emailDesk"]
+        result = await client.patch(url, headers=headers, json={
+            "name": "William", "role": "Founder", "website_url": "https://creator.test",
+            "socials": {"linkedin": "https://linkedin.com/in/william"},
+        })
+        assert result.status_code == 200, result.text
+        saved = result.json()["creator"]
+        assert saved["website_url"] == "https://creator.test"
+        assert saved["verified"] is True
+        assert saved["socials"]["twitter"] == original["twitter"]
+        assert saved["socials"]["emailDesk"] == original["emailDesk"]
+        assert (await client.get(url, headers=headers)).json()["creator"] == saved
+        removed = await client.patch(url, headers=headers, json={
+            "name": "William", "role": "Founder", "website_url": None,
+            "socials": {"linkedin": None}, "verified": False,
+        })
+        assert removed.status_code == 200, removed.text
+        assert removed.json()["creator"]["website_url"] is None
+        assert removed.json()["creator"]["verified"] is False
+        assert "linkedin" not in removed.json()["creator"]["socials"]
+    with creator_apps["azeemlab"].connect() as connection:
+        stored = connection.execute(sa.select(creators.c.socials).where(creators.c.id == 1)).scalar_one()
+        assert stored == original
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("extra", [
+    {"website_url": "javascript:alert(1)"}, {"website_url": "https://name:password@example.test"},
+    {"socials": {"linkedin": "data:text/html,evil"}}, {"socials": {"bad/platform": "https://example.test"}},
+    {"verified": "true"},
+])
+async def test_optional_creator_fields_reject_unsafe_input(creator_apps, dashboard, extra):
+    _, _, headers = dashboard
+    url = BASE + "/apps/azeemlab/creators/1"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        before = (await client.get(url, headers=headers)).json()
+        result = await client.patch(url, headers=headers, json={"name": "William", "role": "Founder", **extra})
+        assert result.status_code == 422, result.text
+        assert (await client.get(url, headers=headers)).json() == before
+
+
+@pytest.mark.asyncio
+async def test_created_verified_profile_roundtrip_and_non_admin_denial(creator_apps, dashboard):
+    _, member, headers = dashboard
+    url = BASE + "/apps/azeemlab/creators"
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        result = await client.post(url, headers=headers, json={
+            "name": "Verified creator", "role": "Editor", "verified": True,
+            "website_url": "https://creator.test", "socials": {"github": "https://github.com/creator"},
+        })
+        assert result.status_code == 201, result.text
+        saved = result.json()["creator"]
+        assert saved["verified"] is True
+        assert saved["website_url"] == "https://creator.test"
+        listed = (await client.get(url, headers=headers)).json()["creators"]
+        assert next(row for row in listed if row["id"] == saved["id"])["verified"] is True
+        member.role = "member"
+        dashboard[0].session.commit()
+        denied = await client.patch(url + f"/{saved['id']}", headers=headers,
+                                    json={"name": "Hacked", "role": "Editor", "verified": True})
+        assert denied.status_code == 403
+
+
+@pytest.mark.asyncio
+async def test_date_sort_is_global_before_pagination_and_nulls_stay_last(creator_apps, dashboard):
+    from datetime import UTC, datetime, timedelta
+    from app.versions.blog_v1_1.schema import posts
+    from tests.test_blog_v1_1 import create
+    _, _, headers = dashboard
+    base = datetime(2026, 1, 1, tzinfo=UTC)
+    rows = []
+    async with httpx.AsyncClient(transport=httpx.ASGITransport(app=app), base_url="http://test") as client:
+        for index in range(26):
+            result = await create(client, headers, title=f"Sorting post {index}")
+            assert result.status_code == 201, result.text
+            rows.append({"id": result.json()["post"]["id"], "created_at": base + timedelta(days=index // 2),
+                         "updated_at": base + timedelta(days=26-index),
+                         "published_at": base + timedelta(days=index) if index % 3 else None})
+        with creator_apps["azeemlab"].begin() as connection:
+            for row in rows:
+                connection.execute(posts.update().where(posts.c.id == row["id"]).values(**{k:v for k,v in row.items() if k != "id"}))
+        for field in ("created_at", "updated_at", "published_at"):
+            for direction in ("asc", "desc"):
+                ordered = sorted(rows, key=lambda row: row["id"], reverse=True)
+                expected = sorted([r for r in ordered if r[field] is not None], key=lambda row: row[field], reverse=direction == "desc")
+                expected += [r for r in ordered if r[field] is None]
+                for page in (1, 2):
+                    result = await client.get(BASE + "/apps/azeemlab/posts", headers=headers,
+                                              params={"sort_by": field, "sort_order": direction, "page": page, "page_size": 5})
+                    assert result.status_code == 200, result.text
+                    assert [r["id"] for r in result.json()["items"]] == [r["id"] for r in expected[(page-1)*5:page*5]]
+                    assert result.json()["total"] == 26
+        for params in ({"sort_by": "title"}, {"sort_order": "desc; DROP TABLE blog_posts"}):
+            assert (await client.get(BASE + "/apps/azeemlab/posts", headers=headers, params=params)).status_code == 422
+
+
+def test_optional_profile_migration_is_additive_and_idempotent():
+    from app.versions.blog_v1_1.creator_profile_migrate import upgrade_schema, verify_schema
+    engine = sa.create_engine("sqlite://")
+    with engine.begin() as connection:
+        connection.exec_driver_sql("CREATE TABLE blog_schema_version(version_num VARCHAR(32))")
+        connection.exec_driver_sql("INSERT INTO blog_schema_version VALUES('blog_0004')")
+        connection.exec_driver_sql("CREATE TABLE creators(id INTEGER PRIMARY KEY, name TEXT)")
+        connection.exec_driver_sql("INSERT INTO creators VALUES(1,'Preserved creator')")
+        assert upgrade_schema(connection)["added"] == ["socials", "verified"]
+        assert upgrade_schema(connection)["added"] == []
+        assert verify_schema(connection)["ready"] is True
+        assert connection.execute(sa.text("SELECT name FROM creators WHERE id=1")).scalar_one() == "Preserved creator"
+        assert connection.execute(sa.text("SELECT version_num FROM blog_schema_version")).scalar_one() == "blog_0004"
+    engine.dispose()

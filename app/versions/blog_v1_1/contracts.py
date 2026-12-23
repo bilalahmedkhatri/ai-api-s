@@ -342,6 +342,7 @@ class AvatarUploadResponse(StrictInput):
 
 
 class CreatorResponse(StrictInput):
+    verified: bool = False
     id: int
     slug: str
     name: str
@@ -355,6 +356,27 @@ class CreatorListResponse(StrictInput):
 
 
 class CreatorProfileInput(StrictInput):
+    website_url: str | None = Field(default=None, max_length=2048)
+    socials: dict[str, str | None] | None = Field(default=None, max_length=16)
+    verified: bool = False
+
+    @field_validator("website_url")
+    @classmethod
+    def website(cls, value):
+        return safe_url(value) if value else None
+
+    @field_validator("socials")
+    @classmethod
+    def social_urls(cls, value):
+        if value is None:
+            return value
+        for platform, url in value.items():
+            if not re.fullmatch(r"[A-Za-z][A-Za-z0-9_ -]{0,39}", platform) or platform == "website":
+                raise ValueError("Invalid social platform.")
+            if url is not None:
+                safe_url(url)
+        return value
+
     name: str = Field(min_length=1, max_length=160)
     role: str = Field(min_length=1, max_length=160)
     department: str | None = Field(default=None, max_length=160)
@@ -385,6 +407,8 @@ class CreatorProfileInput(StrictInput):
 
 class CreatorProfileResponse(CreatorResponse):
     bio: str | None = None
+    website_url: str | None = None
+    socials: dict[str, str] = Field(default_factory=dict)
 
 
 class CreatorEnvelope(StrictInput):

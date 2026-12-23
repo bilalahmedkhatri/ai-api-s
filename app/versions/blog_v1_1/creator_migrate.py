@@ -26,6 +26,8 @@ def creators_table(schema=None):
         sa.Column("department", sa.String(160)),
         sa.Column("bio", sa.Text),
         sa.Column("avatar", sa.Text),
+        sa.Column("socials", sa.JSON, server_default=sa.text("'{}'")),
+        sa.Column("verified", sa.Boolean, server_default=sa.false()),
         sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
         sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
         sa.CheckConstraint("length(trim(name)) > 0", name="ck_creators_name"),

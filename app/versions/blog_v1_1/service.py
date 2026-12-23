@@ -13,6 +13,7 @@ from app.services.dashboard import audit
 from fastapi import HTTPException
 from sqlalchemy.exc import IntegrityError
 
+from .creator_profiles import list_creators as list_creators
 from .details import bind_details
 from .schema import blog_categories as categories
 from .schema import posts
@@ -20,7 +21,6 @@ from .schema import posts
 author_snapshot = legacy.author_snapshot
 original_author_snapshot = legacy.original_author_snapshot
 category_for_name = legacy.category_for_name
-list_creators = legacy.list_creators
 find_creator = legacy.find_creator
 creator_snapshot_from_row = legacy.creator_snapshot_from_row
 
@@ -308,7 +308,13 @@ async def list_posts(
     ownership=None,
     admin=True,
     attach_creator=False,
+    sort_by="updated_at",
+    sort_order="desc",
 ):
+    if sort_by not in {"created_at", "updated_at", "published_at"} or sort_order not in {"asc", "desc"}:
+        raise HTTPException(422, "Invalid blog sort order.")
+    column = posts.c[sort_by]
+    ordering = (column.desc() if sort_order == "desc" else column.asc()).nulls_last()
     conditions = []
     if status:
         conditions.append(posts.c.status == status)
@@ -340,7 +346,7 @@ async def list_posts(
     statement = (
         sa.select(*(column for column in posts.c if column.name != "content_json"))
         .where(*conditions)
-        .order_by(posts.c.updated_at.desc(), posts.c.id.desc())
+        .order_by(ordering, posts.c.id.desc())
         .offset((page - 1) * page_size)
         .limit(page_size)
     )

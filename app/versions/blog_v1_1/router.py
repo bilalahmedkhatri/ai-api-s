@@ -6,7 +6,7 @@ from typing import Literal
 
 import sqlalchemy as sa
 from app.versions.blog_v1_1 import service
-from app.versions.blog_v1_1.creator_profiles import save_creator
+from app.versions.blog_v1_1.creator_profiles import find_creator_profile, save_creator
 from .asset_library import list_assets
 from .config import (
     APP_KEYS,
@@ -285,7 +285,7 @@ async def creator_profile(
     db=Depends(creator_database),
 ):
     require_creator_schema(request)
-    creator = await service.find_creator(db, identifier)
+    creator = await find_creator_profile(db, identifier)
     if creator is None:
         raise HTTPException(404, "Creator profile not found.")
     return {"creator": creator, "audit_recorded": None}
@@ -366,6 +366,8 @@ async def posts(
     status: Literal["draft", "published", "archived"] | None = None,
     locale: str | None = Query(None, max_length=35),
     search: str | None = Query(None, max_length=200),
+    sort_by: Literal["created_at", "updated_at", "published_at"] = "updated_at",
+    sort_order: Literal["asc", "desc"] = "desc",
     scope=Depends(read_access),
     db=Depends(read_database),
 ):
@@ -381,6 +383,8 @@ async def posts(
         status=status,
         locale=locale,
         search=search,
+        sort_by=sort_by,
+        sort_order=sort_order,
         ownership=await service.owned_posts(scope.central, scope.key, scope.membership.id),
         admin=scope.membership.role == "admin",
         attach_creator=getattr(request.state, "blog_revision", None) == "blog_0004",
