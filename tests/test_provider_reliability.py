@@ -310,7 +310,7 @@ async def test_direct_rotation_excludes_rejected_key(setup_generation, failed_st
     assert keys[0].cooldown_until is not None and keys[1].last_used_at is not None
 
 
-@pytest.mark.parametrize("hosted_status", [201, 429])
+@pytest.mark.parametrize("hosted_status", [201, 402, 429])
 async def test_hosted_replicate_wire_contract_and_gemini_fallback(
     setup_generation, monkeypatch, hosted_status
 ):
@@ -435,8 +435,10 @@ async def test_gemini_text_fallback_requires_compatible_catalog_endpoint_and_key
     ]
 
 
-@pytest.mark.parametrize("phase", ["post", "poll"])
-async def test_replicate_protocol_loss_is_never_resubmitted(setup_generation, monkeypatch, phase):
+@pytest.mark.parametrize("phase", ["post", "poll", "poll-payment-required"])
+async def test_replicate_uncertain_failure_is_never_resubmitted(
+    setup_generation, monkeypatch, phase
+):
     client, headers, call, db, _ = setup_generation
     db.add(AIModel(provider="replicate", name=replicate_chat.HOSTED_GPT))
     await db.commit()
@@ -449,8 +451,10 @@ async def test_replicate_protocol_loss_is_never_resubmitted(setup_generation, mo
 
     def provider(request):
         requests.append(request.method)
-        if phase == "poll" and request.method == "POST":
+        if phase != "post" and request.method == "POST":
             return httpx.Response(201, json={"id": "fixture", "status": "processing"})
+        if phase == "poll-payment-required":
+            return httpx.Response(402)
         raise httpx.RemoteProtocolError("private protocol failure", request=request)
 
     http_client = httpx.AsyncClient
@@ -466,10 +470,14 @@ async def test_replicate_protocol_loss_is_never_resubmitted(setup_generation, mo
     response = await client.post(
         "/api/v1/generate/", headers=headers, json={"prompt": "Write a letter."}
     )
-    assert response.status_code == 502
-    assert response.json()["detail"]["code"] == "provider_connection_error"
+    expected = (
+        (503, "generation_unavailable")
+        if phase == "poll-payment-required"
+        else (502, "provider_connection_error")
+    )
+    assert (response.status_code, response.json()["detail"]["code"]) == expected
     assert call.await_count == 1
-    assert requests == (["POST", "GET"] if phase == "poll" else ["POST"])
+    assert requests == (["POST"] if phase == "post" else ["POST", "GET"])
 
 
 @pytest.mark.parametrize("broken_transport", [False, True])

@@ -26,7 +26,9 @@ from app.services.replicate_chat import HOSTED_GPT, complete_hosted_gpt
 logger = logging.getLogger(__name__)
 LLM_TIMEOUT = 15
 MAX_MODEL_ATTEMPTS = 4
-EXPLICIT_PROVIDER_FAILURES = {401, 403, 404, 413, 429, 503}
+# Payment Required rejects submission. Replicate polling errors still stop
+# before this set is consulted because a prediction may already be running.
+EXPLICIT_PROVIDER_FAILURES = {401, 402, 403, 404, 413, 429, 503}
 _SECOND_CHAT_MODEL = HOSTED_GPT
 _PRIMARY_VISION = "gemini/gemini-flash-latest"
 _VISION_FALLBACKS = ["openrouter/google/gemma-4-31b-it:free", "openrouter/free"]
