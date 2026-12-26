@@ -100,6 +100,7 @@ async def test_recovery_does_not_retry_generation_or_charge_stale_success(unit_d
 async def test_failed_provider_tokens_are_observed_but_never_billed(records, monkeypatch):
     db, headers = records
     error = RuntimeError("fake-secret")
+    error.status_code = 503
     error.usage = {"prompt_tokens": 99, "completion_tokens": 77}
     success = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="4"))],
                               model="actual", usage=SimpleNamespace(prompt_tokens=3, completion_tokens=1))

@@ -1,5 +1,6 @@
 """Provider key claims use isolated databases and fake secrets only."""
 import asyncio
+import datetime
 import importlib.util
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
@@ -84,14 +85,16 @@ async def test_one_key_and_quota_boundary(pool):
 
 
 async def test_daily_reset_preserves_total(pool):
-    add(pool, "keep", total_count=8, requests_today=3)
+    yesterday = datetime.datetime.now(datetime.UTC).date() - datetime.timedelta(days=1)
+    add(pool, "keep", total_count=8, requests_today=3, quota_day=yesterday)
     await key_manager.reset_daily_counts(pool, "gemini")
     assert counts(pool)["keep"] == (8, 0)
 
 
 async def test_cron_reset_is_post_only_and_provider_scoped(pool):
-    add(pool, "selected", total_count=8, requests_today=3)
-    add(pool, "other", provider="groq", total_count=9, requests_today=4)
+    yesterday = datetime.datetime.now(datetime.UTC).date() - datetime.timedelta(days=1)
+    add(pool, "selected", total_count=8, requests_today=3, quota_day=yesterday)
+    add(pool, "other", provider="groq", total_count=9, requests_today=4, quota_day=yesterday)
     path = "/api/v1/cron/reset-daily-keys"
     async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
         assert (await client.get(path, headers=ADMIN)).status_code == 405
@@ -109,17 +112,16 @@ async def test_cron_reset_is_post_only_and_provider_scoped(pool):
         assert counts(pool) == {"selected": (8, 0), "other": (9, 4)}
         response = await client.post(path, headers=ADMIN)
         assert response.status_code == 200
-        assert response.json()["keys_affected"] == 2
+        assert response.json()["keys_affected"] == 1
         assert counts(pool) == {"selected": (8, 0), "other": (9, 0)}
 
 
-async def test_decrypt_failure_rolls_back_all_claims(pool):
+async def test_decrypt_failure_rolls_back_corrupt_claim_and_uses_valid_key(pool):
     row = add(pool, "broken")
     row.encrypted_key = "invalid"
     add(pool, "valid")
-    with pytest.raises(ValueError, match="invalid stored credential"):
-        await key_manager.claim_provider_keys(pool, "gemini")
-    assert counts(pool) == {"broken": (0, 0), "valid": (0, 0)}
+    assert await key_manager.claim_provider_keys(pool, "gemini") == ["fake-key-valid"]
+    assert counts(pool) == {"broken": (0, 0), "valid": (1, 1)}
 
 
 async def test_endpoint_returns_only_raw_keys_and_no_store(pool):
@@ -169,7 +171,7 @@ def test_postgres_claim_locks_selection_and_increments_in_sql():
     assert "FOR UPDATE SKIP LOCKED" in sql
     assert "UPDATE provider_api_keys" in sql and "RETURNING" in sql
     assert "total_count=(provider_api_keys.total_count +" in sql
-    assert "requests_today=(provider_api_keys.requests_today +" in sql
+    assert "requests_today=(CASE WHEN" in sql and "quota_day=" in sql
     assert "LIMIT" in sql
 
 

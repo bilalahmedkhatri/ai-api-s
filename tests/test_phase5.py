@@ -4,6 +4,7 @@ import gzip
 import os
 import tempfile
 from pathlib import Path
+from unittest.mock import AsyncMock
 
 import pytest
 from fastapi.testclient import TestClient
@@ -39,10 +40,18 @@ def test_deep_health_returns_components():
 
 
 def test_deep_health_db_ok():
-    """PostgreSQL should always be reachable in the test environment."""
+    """The isolated database responds independently of provider availability."""
     resp = client.get("/api/v1/health/")
     body = resp.json()
     assert body["components"]["database"]["status"] == "ok"
+
+
+def test_deep_health_database_failure_is_sanitized(unit_db, monkeypatch, caplog):
+    monkeypatch.setattr(unit_db, "execute", AsyncMock(side_effect=RuntimeError("private database detail")))
+    response = client.get("/api/v1/health/")
+    assert response.status_code == 503
+    assert response.json()["components"]["database"]["status"] == "unavailable"
+    assert "private database detail" not in response.text + caplog.text
 
 
 def test_deep_health_upstash_degraded_without_credentials():

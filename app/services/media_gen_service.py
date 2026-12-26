@@ -18,7 +18,12 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.core.config import settings
 from app.models.db_models import MediaModel
 from app.services.generation_telemetry import begin_attempt, observe_http, provider_attempt
-from app.services.key_manager import get_next_available_key, mark_key_quota_exceeded, mark_key_used
+from app.services.key_manager import (
+    get_next_available_key,
+    mark_key_quota_exceeded,
+    mark_key_used,
+    provider_retry_after,
+)
 from app.services.model_endpoints import legacy_views
 
 logger = logging.getLogger(__name__)
@@ -149,7 +154,7 @@ async def _post_media(client, db, model, key_lock, **payload):
     if key:
         async with key_lock:
             if response.status_code == 429:
-                await mark_key_quota_exceeded(db, key[0])
+                await mark_key_quota_exceeded(db, key[0], retry_after=provider_retry_after(response))
             elif response.is_success:
                 try:
                     await mark_key_used(db, key[0], reserved=True)

@@ -321,6 +321,7 @@ async def test_final_persistence_failure_does_not_return_success(generation_reco
 async def test_fallback_records_all_attempts_but_accounts_only_success(generation_records):
     client, auth, _, provider, db, _ = generation_records
     failed = RuntimeError("secret upstream response")
+    failed.status_code = 503
     failed.usage = SimpleNamespace(prompt_tokens=99, completion_tokens=88)
     provider.side_effect = [failed, provider.return_value]
     response = await client.post("/api/v1/generate/", headers=auth, json={"prompt": "Hello"})
@@ -356,7 +357,9 @@ async def test_actual_provider_attempts_stay_bounded_with_many_candidates(
             },
         )
     await db.commit()
-    provider.side_effect = RuntimeError("private provider failure")
+    failure = RuntimeError("private provider failure")
+    failure.status_code = 503
+    provider.side_effect = failure
     response = await client.post("/api/v1/generate/", headers=auth, json={"prompt": "Hello"})
     assert response.status_code == 503 and provider.await_count == 4
     row = db.session.scalars(select(Query)).one()

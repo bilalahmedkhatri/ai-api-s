@@ -10,9 +10,9 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.config import settings
 from app.services.key_manager import (
+    cool_rejected_key,
     get_key_for_model,
     get_next_available_key,
-    mark_key_quota_exceeded,
     mark_key_used,
 )
 
@@ -76,13 +76,14 @@ async def extract_visual_queries(
     active_key_id: int | None = None
     active_key: str | None = None
 
-    key_info = await get_key_for_model(db, model_name)
+    key_info = await get_key_for_model(db, model_name, reserve=True)
     if key_info:
         active_key_id, active_key = key_info
     else:
         # Fallback to .env setting
         active_key = settings.groq_api_key or None
 
+    rejected_keys = set()
     for attempt in range(max_retries + 1):
         try:
             t0 = time.perf_counter()
@@ -100,7 +101,11 @@ async def extract_visual_queries(
 
             # Mark key used in DB for tracking quota and requests_today
             if active_key_id is not None:
-                await mark_key_used(db, active_key_id)
+                try:
+                    await mark_key_used(db, active_key_id, reserved=True)
+                except Exception as exc:
+                    await db.rollback()
+                    logger.warning("Keyword key bookkeeping failed error_type=%s", type(exc).__name__)
                 logger.info(
                     "Extracted keywords in %.2fs using model=%s (key_id=%d updated)",
                     elapsed,
@@ -122,17 +127,16 @@ async def extract_visual_queries(
             return KeywordExtractionResult(queries=items)
 
         except Exception as exc:
-            err_str = str(exc).lower()
-            if ("429" in err_str or "quota" in err_str or "rate limit" in err_str) and active_key_id is not None:
-                logger.warning("Key id=%d quota exceeded on %s: %s", active_key_id, model_name, exc)
-                await mark_key_quota_exceeded(db, active_key_id)
-                next_key = await get_next_available_key(db, provider)
-                if next_key and attempt < max_retries:
-                    active_key_id, active_key = next_key
-                    logger.info("Rotated to next available key id=%d for attempt %d", active_key_id, attempt + 1)
-                    continue
-
-            logger.error("Keyword extraction failed for model=%s: %s", model_name, exc)
-            raise exc
+            if active_key_id is not None and await cool_rejected_key(db, active_key_id, exc):
+                rejected_keys.add(active_key_id)
+                if attempt < max_retries:
+                    next_key = await get_next_available_key(
+                        db, provider, reserve=True, exclude_ids=rejected_keys
+                    )
+                    if next_key:
+                        active_key_id, active_key = next_key
+                        continue
+            logger.warning("Keyword extraction failed model=%s error_type=%s", model_name, type(exc).__name__)
+            raise RuntimeError("Keyword extraction failed") from None
 
     return KeywordExtractionResult(queries=[])

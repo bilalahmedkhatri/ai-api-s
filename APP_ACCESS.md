@@ -225,7 +225,7 @@ Live-preview migration `f53c9e012d74` follows that checkpoint revision. Both exi
 
 ## Daily provider-key reset
 
-Use `POST /api/v1/cron/reset-daily-keys` with the cron secret; GET is no longer supported. Set QStash's destination method to POST. Optional `?provider=gemini` scopes the reset to that provider (case-insensitive); omitting it resets all providers. Empty or invalid identifiers return 422; an unknown provider affects zero rows. The existing reset sets requests_today=0 and is_active=true, including manually disabled keys; total_count is preserved. Repository reference checks found no runtime GET callers; external scheduler configuration must be checked separately. Deploy the backend change before testing the production route.
+Use `POST /api/v1/cron/reset-daily-keys` with the cron secret at 00:00 UTC (05:00 Pakistan time). Set QStash's destination method to POST. Optional `?provider=gemini` is case-insensitive; omit it to process all providers. Invalid identifiers return 422; an unknown provider affects zero rows. A repeat invocation does not erase usage already reserved for the same UTC day. The separate authenticated `POST /api/v1/keys/provider/reset-daily` deliberately forces a counter reset. Both preserve administrative activation, cooldown, encrypted credentials and lifetime claims. See the [gateway rollout notes](GENERATION_API.md#provider-key-availability-and-rollout) before changing the deployed scheduler or schema.
 
 ## Admin-only provider key allocation
 

@@ -523,8 +523,12 @@ class ProviderAPIKey(Base):
     # Optional daily quota limit â€” None means unlimited
     daily_limit: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
-    # Counter reset every midnight UTC via a cron or reset_daily_counts()
+    # UTC-day counter, advanced by the first reservation or the scheduled reset.
     requests_today: Mapped[int] = mapped_column(Integer, default=0, nullable=False)
+    quota_day: Mapped[datetime.date | None] = mapped_column(
+        default=lambda: datetime.datetime.now(datetime.UTC).date()
+    )
+    cooldown_until: Mapped[datetime.datetime | None] = mapped_column(DateTime(timezone=True))
 
     # Lifetime allocations from the provider-key claim endpoint; never reset daily.
     total_count: Mapped[int] = mapped_column(BigInteger, default=0, server_default="0", nullable=False)

@@ -19,7 +19,7 @@ from app.services.key_manager import (
     toggle_key,
     update_provider_key,
 )
-from fastapi import APIRouter, Depends, Header, HTTPException, Path, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Path, Query, Response, status
 from pydantic import BaseModel, Field
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -197,7 +197,8 @@ async def add_provider_key_endpoint(
             "daily_limit": key_obj.daily_limit,
         }
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        logger.warning("Provider key creation failed error_type=%s", type(exc).__name__)
+        raise HTTPException(status_code=400, detail="Provider key could not be created") from None
 
 
 @router.get(
@@ -335,7 +336,8 @@ async def update_provider_key_endpoint(
     except HTTPException:
         raise
     except Exception as exc:
-        raise HTTPException(status_code=400, detail=str(exc)) from exc
+        logger.warning("Provider key update failed error_type=%s", type(exc).__name__)
+        raise HTTPException(status_code=400, detail="Provider key could not be updated") from None
 
 
 @router.delete(
@@ -365,23 +367,27 @@ async def delete_provider_key_endpoint(
 
 @router.post(
     "/provider/reset-daily",
-    summary="Reset daily request counters (run at midnight UTC)",
+    summary="Manually reset daily request counters",
     tags=["Provider API Keys"],
 )
 async def reset_daily_counts_endpoint(
-    provider: str | None = None,
+    provider: str | None = Query(default=None, min_length=1, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$"),
     db: AsyncSession = Depends(get_db),
     authorization: str | None = Header(default=None),
     x_cron_secret: str | None = Header(default=None, alias="X-Cron-Secret"),
     cron_secret_header: str | None = Header(default=None, alias="Cron-Secret"),
     cron_secret_env_header: str | None = Header(default=None, alias="CRON_SECRET"),
 ):
-    """Resets requests_today=0 and re-enables quota-exhausted keys. Call once per day."""
+    """Force a counter reset without changing administrator activation or cooldown."""
     verify_cron_authorization(
         authorization=authorization,
         x_cron_secret=x_cron_secret,
         cron_secret_header=cron_secret_header,
         cron_secret_env_header=cron_secret_env_header,
     )
-    count = await reset_daily_counts(db, provider=provider)
+    try:
+        count = await reset_daily_counts(db, provider=provider, force=True)
+    except Exception as exc:
+        logger.error("Manual daily key reset failed error_type=%s", type(exc).__name__)
+        raise HTTPException(500, "Daily key reset failed") from None
     return {"status": "reset", "keys_affected": count, "provider": provider or "all"}

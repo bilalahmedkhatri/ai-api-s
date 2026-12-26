@@ -276,6 +276,8 @@ Desktop.ini
 /docs/*
 /tests/*
 !/tests/test_blog_creator_profiles.py
+!/tests/test_provider_reliability.py
+!/tests/test_provider_key_postgres.py
 /scripts/.blog-receipts/
 /script/blog_publish_v2_automate/.receipts/
 /script/blog_publish_v2_automate/*.key

@@ -125,6 +125,7 @@ async def test_success_survives_accounting_failure_with_durable_tokens(records, 
 async def test_failed_attempt_usage_never_charges_user(records, monkeypatch):
     db, headers = records
     error = RuntimeError("private failed attempt")
+    error.status_code = 503
     error.usage = SimpleNamespace(prompt_tokens=99, completion_tokens=77)
     success = SimpleNamespace(
         choices=[SimpleNamespace(message=SimpleNamespace(content="4"))], model="gpt-4o",

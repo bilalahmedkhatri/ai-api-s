@@ -49,8 +49,8 @@ async def _check_db(db: AsyncSession) -> ComponentHealth:
             detail=f"select_1={val}",
         )
     except Exception as exc:
-        logger.error("Health: DB check failed: %s", exc)
-        return ComponentHealth(status="unavailable", detail=str(exc))
+        logger.error("Health: DB check failed error_type=%s", type(exc).__name__)
+        return ComponentHealth(status="unavailable", detail="Database connectivity check failed")
 
 
 async def _check_upstash() -> ComponentHealth:
@@ -71,7 +71,8 @@ async def _check_upstash() -> ComponentHealth:
             detail=detail,
         )
     except Exception as exc:
-        return ComponentHealth(status="degraded", detail=str(exc))
+        logger.warning("Health: cache check failed error_type=%s", type(exc).__name__)
+        return ComponentHealth(status="degraded", detail="Cache connectivity check failed")
 
 
 @router.get("/", response_model=HealthResponse, summary="Deep health check")

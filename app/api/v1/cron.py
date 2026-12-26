@@ -1,13 +1,15 @@
 """app/api/v1/cron.py — HTTP Cron Trigger endpoints (Upstash QStash / external webhooks)."""
 
 import logging
+
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, status
 from sqlalchemy.ext.asyncio import AsyncSession
+
 from app.core.config import settings
 from app.db.database import get_db
+from app.services.key_manager import reset_daily_counts
 from app.services.openrouter_sync import run_openrouter_model_sync
 from app.services.provider_models_sync import run_provider_models_sync
-from app.services.key_manager import reset_daily_counts
 
 logger = logging.getLogger(__name__)
 
@@ -132,7 +134,7 @@ async def reset_daily_keys_endpoint(
     cron_secret_env_header: str | None = Header(default=None, alias="CRON_SECRET"),
 ):
     """
-    Resets `requests_today = 0` and re-enables all quota-exhausted provider keys.
+    Advances daily counters to the current UTC day without changing activation.
 
     Schedule this endpoint to fire daily at **00:00 UTC** via Upstash QStash or any cron
     service so the DB-backed Gemini key rotation pool refreshes automatically every day.
@@ -157,8 +159,8 @@ async def reset_daily_keys_endpoint(
             "provider": provider or "all",
         }
     except Exception as exc:
-        logger.error("Error resetting daily key counts: %s", exc, exc_info=True)
+        logger.error("Daily key reset failed error_type=%s", type(exc).__name__)
         raise HTTPException(
             status_code=status.HTTP_500_INTERNAL_SERVER_ERROR,
-            detail=f"Daily key reset failed: {str(exc)}",
-        )
+            detail="Daily key reset failed",
+        ) from None

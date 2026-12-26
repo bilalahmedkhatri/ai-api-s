@@ -115,8 +115,13 @@ Content-Length and streamed bytes before JSON parsing, even for chunked uploads.
 An upstream server may impose a smaller cap. Deadline cancellation is cooperative;
 it cannot undo upstream work already accepted by a provider.
 
-Routing reuses `_pick_models` and `_model_name` from `model_router`, including its
-current preferred model, active/chat capability filtering and candidate ordering.
+Routing uses the active `ai_models` catalog, its provider pool, and compatible
+LiteLLM chat endpoints. It preserves the leading model (normally
+`openai/gpt-4o-mini`) and the recognized hosted Replicate model in second
+position when present, then makes Gemini text candidates reachable before the
+cap. Other active alternatives remain available in free/price/ID order within
+their group. OpenRouter, inactive/incompatible endpoints, and non-chat models
+(including Gemini TTS and Live-only models) are excluded.
 Generation caps actual provider calls at four; unavailable keys and insufficient
 contexts do not consume that call budget. It reuses provider-scoped DB keys with
 atomic daily request reservations; no environment-key fallback or end-user credit
@@ -138,12 +143,30 @@ Inspection of the installed LiteLLM catalog on 2026-10-17 found:
 |---|---:|---:|
 | gpt-4o-mini / gpt-4o | 128000 | 16384 |
 | gemini/gemini-2.5-flash | 1048576 | 65535 |
+| gemini/gemini-3.5-flash-lite (Phase 1 locked catalog) | 1048576 | 65536 |
 
 These are local metadata examples, not confirmation that these models/keys are
-active in the configured database or available from providers. The catalog fell
-back to its installed backup because remote refresh was unavailable. Runtime
-checks inspect each selected row's metadata. LiteLLM's schema distinguishes
+active in the configured database or available from providers. Recheck an
+eligible Gemini text row, its active LiteLLM chat endpoint where configured,
+and an eligible database key before relying on fallback. The Phase 1 tests
+use the locked LiteLLM catalog's `gemini/gemini-3.5-flash-lite` entry. Google lists
+it as the [replacement for Gemini 2.5 Flash](https://aistudio.google.com/docs/deprecations#gemini-2.5-flash-models).
+No production model was registered or changed. Runtime checks inspect each
+selected row's metadata rather than hardcoding a Gemini model name.
+LiteLLM's schema distinguishes
 [input/output capacities from the legacy max_tokens field](https://github.com/BerriAI/litellm/blob/main/model_prices_and_context_window.schema.json).
+
+Only the exact `replicate/openai/gpt-4o-mini` model can inherit missing
+capacities from the base GPT-4o-mini entry. Exact hosted metadata wins.
+[Replicate's model schema](https://replicate.com/openai/gpt-4o-mini/api/schema)
+and [run examples](https://replicate.com/openai/gpt-4o-mini/examples) identify the
+underlying model and the `system_prompt` and `max_completion_tokens` inputs.
+The gateway uses the installed LiteLLM request transformer with those fields
+and a single prediction submission, rather than the generic Replicate
+translation to `max_new_tokens` or the SDK's connection-retry transport.
+Prediction polls never resubmit. A completed prediction without provider
+finish metadata returns `unknown`, not a fabricated `stop`. Token counts on
+this adapter are local estimates when available; they are not an invoice.
 
 For Next.js clients moving to this new route, replace the old 4,096-code-point
 check with the deployed `GENERATION_MAX_PROMPT_CHARS` (default **32,768**) and send
@@ -171,15 +194,48 @@ Generation errors follow the existing `detail` envelope, adding stable codes:
 | 503 | `no_provider_key`, `provider_unavailable`, `generation_unavailable`, `record_persistence_failed` |
 | 504 | `provider_timeout`, `request_timeout` |
 
-Provider SDK and LiteLLM retries are explicitly zero (`max_retries=0`,
-`num_retries=0`); the installed OpenAI adapter passes that value through. The only
-fallbacks are the existing bounded DB candidate order after explicit provider
-failures (including 429, which marks the key exhausted). Ambiguous timeout or
-connection loss stops immediately; refusal, malformed/empty output and known
-truncation also stop. No quality repair calls or tool execution occur. An overall
-timeout may leave upstream generation running; Next.js must decide whether to
-retry and must provide its own duplicate-charge protection. See LiteLLM's
-[retry-layer documentation](https://docs.litellm.ai/docs/routing).
+LiteLLM retries/fallbacks are disabled. Gemini uses the LiteLLM adapter with a
+single-submission HTTP client; the exact hosted Replicate transport also avoids
+automatic submission retries. An explicit key rejection can try a different
+key, with at most one rotation per model and one early rotation before giving
+other candidates a turn. Skips do not consume the four-provider-call budget.
+Explicit service unavailability can move to another model without marking the
+entire provider unhealthy. A timeout, transport loss, or otherwise unclassified
+completion is not replayed; refusal, empty/malformed output and known
+truncation are terminal for direct generation. No quality repair or tool
+execution occurs. An overall timeout can leave upstream work running. The
+Next.js integration retains its reservation on uncertain outcomes instead of
+automatically replaying the request.
+
+### Provider-key availability and rollout
+
+- An explicit HTTP 429 cools down the affected key, not the whole provider.
+  Accept delta-seconds or an HTTP date in `Retry-After`, capped at 15 minutes.
+  Missing, malformed or past times use 60 seconds. Key-specific 401/403
+  defaults to five minutes when the provider supplies no usable delay.
+  Repeated events cannot shorten a persisted cooldown.
+- Finite gateway quotas count reservations, not successes; the limit is checked
+  again in the same atomic update that consumes the slot. Confirmed daily
+  exhaustion is distinct from throttling. Do not infer a daily limit from a
+  generic provider 429 or apply a model/project-scoped signal to every key.
+  TTS, media and keyword extraction keep their existing configured fallback
+  paths; the prompt-only and query text paths use database credentials only.
+- At **00:00 UTC (05:00 Pakistan time)** a key gets a new gateway quota day. The
+  first reservation works even when cron misses midnight. Authenticated
+  `POST /api/v1/cron/reset-daily-keys` advances older rows only, including with a
+  provider filter. Authenticated `POST /api/v1/keys/provider/reset-daily`
+  deliberately forces a counter reset. Neither operation changes activation,
+  encrypted credentials, limits, cooldowns or lifetime claim counts.
+- Before deploying the new code, apply Alembic revision `b761ca2b01ef` after
+  confirming the intended database. It preserves IDs, encrypted keys, current
+  counts and administrative state. Review previously inactive keys manually;
+  the old implementation did not distinguish an automatic disable from an
+  administrator action. Avoid mixed-version workers that can still reactivate
+  keys or write counters without the UTC marker. Roll back the code before
+  dropping the columns; a schema downgrade discards cooldown/day markers only.
+- Keep `AI_GATEWAY_GENERATE_URL`, `AI_GATEWAY_QUERY_URL` and `AI_GATEWAY_API_KEY`
+  server-only on the frontend. Do not configure an alternative gateway without
+  an explicitly verified compatible URL and its own server-only credential.
 
 Operational logs contain request ID, internal selected model, sizes, elapsed time
 and outcome/error category, without prompts, answers, secrets or raw exception
@@ -190,8 +246,8 @@ in production.
 
 ## Shared query records and ownership
 
-Generation now persists in the **existing `queries` and `final_responses` tables**;
-there is no new table, column or migration. `Query.raw_query` stores the full
+Generation persists in the **existing `queries` and `final_responses` tables**;
+the provider-key migration does not modify either table. `Query.raw_query` stores the full
 validated prompt. `FinalResponse.generated_output` stores provider text, including
 known partial text for failed/truncated attempts when available. Partial text is
 never returned as a successful generation. No fake `search_results` rows are made.

@@ -2,8 +2,10 @@
 
 import datetime
 import logging
+import math
+from email.utils import parsedate_to_datetime
 
-from sqlalchemy import select, update
+from sqlalchemy import case, or_, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core.encryption import decrypt_token, encrypt_token
@@ -15,6 +17,7 @@ logger = logging.getLogger(__name__)
 # ---------------------------------------------------------------------------
 # CRUD helpers
 # ---------------------------------------------------------------------------
+
 
 async def add_provider_key(
     db: AsyncSession,
@@ -54,29 +57,14 @@ async def list_provider_keys(db: AsyncSession, provider: str) -> list[dict]:
         .order_by(ProviderAPIKey.priority.asc())
     )
     keys = result.scalars().all()
-    return [
-        {
-            "id": k.id,
-            "provider": k.provider,
-            "label": k.label,
-            "priority": k.priority,
-            "is_active": k.is_active,
-            "daily_limit": k.daily_limit,
-            "requests_today": k.requests_today,
-            "is_within_limit": k.is_within_limit,
-            "last_used_at": k.last_used_at.isoformat() if k.last_used_at else None,
-            "created_at": k.created_at.isoformat(),
-        }
-        for k in keys
-    ]
+    today = _utc_now().date()
+    return [_key_metadata(key, today) for key in keys]
 
 
 async def toggle_key(db: AsyncSession, key_id: int, is_active: bool) -> bool:
     """Enable or disable a key by its ID."""
     result = await db.execute(
-        update(ProviderAPIKey)
-        .where(ProviderAPIKey.id == key_id)
-        .values(is_active=is_active)
+        update(ProviderAPIKey).where(ProviderAPIKey.id == key_id).values(is_active=is_active)
     )
     await db.commit()
     return result.rowcount > 0
@@ -85,9 +73,8 @@ async def toggle_key(db: AsyncSession, key_id: int, is_active: bool) -> bool:
 async def delete_provider_key(db: AsyncSession, key_id: int) -> bool:
     """Permanently delete a key by its ID."""
     from sqlalchemy import delete as sql_delete
-    result = await db.execute(
-        sql_delete(ProviderAPIKey).where(ProviderAPIKey.id == key_id)
-    )
+
+    result = await db.execute(sql_delete(ProviderAPIKey).where(ProviderAPIKey.id == key_id))
     await db.commit()
     return result.rowcount > 0
 
@@ -118,6 +105,7 @@ async def update_provider_key(
         key.label = label.strip()
     if plain_key is not None:
         key.encrypted_key = encrypt_token(plain_key)
+        key.cooldown_until = None
     if priority is not None:
         key.priority = priority
     if daily_limit is not None:
@@ -125,7 +113,14 @@ async def update_provider_key(
 
     await db.commit()
     await db.refresh(key)
-    logger.info("Updated provider key id=%d (provider=%s, label=%s)", key_id, key.provider, key.label)
+    logger.info(
+        "Updated provider key id=%d (provider=%s, label=%s)", key_id, key.provider, key.label
+    )
+    return _key_metadata(key, _utc_now().date())
+
+
+def _key_metadata(key, today):
+    count = key.requests_today if key.quota_day and key.quota_day >= today else 0
     return {
         "id": key.id,
         "provider": key.provider,
@@ -133,174 +128,280 @@ async def update_provider_key(
         "priority": key.priority,
         "is_active": key.is_active,
         "daily_limit": key.daily_limit,
-        "requests_today": key.requests_today,
-        "is_within_limit": key.is_within_limit,
+        "requests_today": count,
+        "is_within_limit": key.daily_limit is None or count < key.daily_limit,
         "last_used_at": key.last_used_at.isoformat() if key.last_used_at else None,
         "created_at": key.created_at.isoformat(),
     }
 
 
-async def reset_daily_counts(db: AsyncSession, provider: str | None = None) -> int:
-    """
-    Reset requests_today to 0 for all keys (or a specific provider).
-    Call this once per day via a scheduled cron.
-    Also re-enables keys that were disabled only due to quota exhaustion.
-    """
-    filters = []
-    if provider:
-        filters.append(ProviderAPIKey.provider == provider.lower())
+def _utc_now() -> datetime.datetime:
+    return datetime.datetime.now(datetime.UTC)
 
-    result = await db.execute(
-        update(ProviderAPIKey)
-        .where(*filters)
-        .values(requests_today=0, is_active=True)
+
+def _stale_day(day):
+    return (ProviderAPIKey.quota_day.is_(None)) | (ProviderAPIKey.quota_day < day)
+
+
+def _daily_count(day):
+    return case((_stale_day(day), 0), else_=ProviderAPIKey.requests_today)
+
+
+def _daily_slot(day):
+    return {
+        "requests_today": _daily_count(day) + 1,
+        "quota_day": case((_stale_day(day), day), else_=ProviderAPIKey.quota_day),
+    }
+
+
+def _eligible(provider, now):
+    return (
+        ProviderAPIKey.provider == provider,
+        ProviderAPIKey.is_active.is_(True),
+        or_(ProviderAPIKey.cooldown_until.is_(None), ProviderAPIKey.cooldown_until <= now),
+        or_(
+            ProviderAPIKey.daily_limit.is_(None),
+            _daily_count(now.date()) < ProviderAPIKey.daily_limit,
+        ),
     )
+
+
+async def reset_daily_counts(db: AsyncSession, provider: str | None = None, *, force=False) -> int:
+    """Advance only older UTC counters unless an admin explicitly requests a reset."""
+    today = _utc_now().date()
+    statement = update(ProviderAPIKey)
+    if provider:
+        statement = statement.where(ProviderAPIKey.provider == provider.lower())
+    if not force:
+        statement = statement.where(_stale_day(today))
+    result = await db.execute(statement.values(requests_today=0, quota_day=today))
     await db.commit()
-    count = result.rowcount
-    logger.info("Reset daily counts for %d keys (provider=%s)", count, provider or "all")
-    return count
+    logger.info(
+        "Reset daily counters for %d keys (provider=%s)", result.rowcount, provider or "all"
+    )
+    return result.rowcount
 
 
-# ---------------------------------------------------------------------------
-# Key rotation logic
-# ---------------------------------------------------------------------------
-
-def _provider_key_claim_statement(provider: str):
+def _provider_key_claim_statement(provider: str, *, excluded=()):
+    now = _utc_now()
+    eligible = _eligible(provider, now)
     selected = (
         select(ProviderAPIKey.id)
-        .where(
-            ProviderAPIKey.provider == provider,
-            ProviderAPIKey.is_active.is_(True),
-            (ProviderAPIKey.daily_limit.is_(None))
-            | (ProviderAPIKey.requests_today < ProviderAPIKey.daily_limit),
+        .where(*eligible, ProviderAPIKey.id.not_in(excluded))
+        .order_by(
+            ProviderAPIKey.total_count,
+            _daily_count(now.date()),
+            ProviderAPIKey.priority,
+            ProviderAPIKey.id.desc(),
         )
-        .order_by(ProviderAPIKey.total_count, ProviderAPIKey.requests_today,
-                  ProviderAPIKey.priority, ProviderAPIKey.id.desc())
         .limit(2)
         .with_for_update(skip_locked=True)
     )
     return (
         update(ProviderAPIKey)
-        .where(ProviderAPIKey.id.in_(selected))
-        .values(total_count=ProviderAPIKey.total_count + 1,
-                requests_today=ProviderAPIKey.requests_today + 1)
-        .returning(ProviderAPIKey.id, ProviderAPIKey.encrypted_key,
-                   ProviderAPIKey.total_count, ProviderAPIKey.requests_today, ProviderAPIKey.priority)
+        .where(ProviderAPIKey.id.in_(selected), *eligible)
+        .values(total_count=ProviderAPIKey.total_count + 1, **_daily_slot(now.date()))
+        .returning(
+            ProviderAPIKey.id,
+            ProviderAPIKey.encrypted_key,
+            ProviderAPIKey.total_count,
+            ProviderAPIKey.requests_today,
+            ProviderAPIKey.priority,
+        )
         .execution_options(synchronize_session=False)
     )
 
 
 async def claim_provider_keys(db: AsyncSession, provider: str) -> list[str]:
-    """Atomically allocate up to two least-used eligible keys; return secrets only."""
+    """Atomically allocate up to two least-used decryptable keys."""
+    excluded = set()
+    provider = provider.strip().lower()
     try:
-        rows = (await db.execute(_provider_key_claim_statement(provider.strip().lower()))).all()
-        rows.sort(key=lambda row: (row.total_count, row.requests_today, row.priority, -row.id))
-        keys = [decrypt_token(row.encrypted_key) for row in rows]
-        await db.commit()
-        return keys
+        while True:
+            rows = (
+                await db.execute(_provider_key_claim_statement(provider, excluded=excluded))
+            ).all()
+            rows.sort(key=lambda row: (row.total_count, row.requests_today, row.priority, -row.id))
+            keys = []
+            for row in rows:
+                plain = _decrypt_key(row.id, row.encrypted_key)
+                if plain is None:
+                    excluded.add(row.id)
+                else:
+                    keys.append(plain)
+            if len(keys) == len(rows):
+                if excluded and not keys:
+                    raise ValueError("No stored credential could be decrypted")
+                await db.commit()
+                return keys
+            # Undo the entire allocation before reselecting without corrupt rows.
+            await db.rollback()
     except Exception:
         await db.rollback()
         raise
 
 
-async def get_next_available_key(db: AsyncSession, provider: str, after_id: int | None = None,
-                                 *, reserve: bool = False) -> tuple[int, str] | None:
-    """
-    Returns (key_id, plain_api_key) of an available key. Priority-first by default;
-    TTS supplies after_id to cycle eligible IDs. None means no usable key exists.
+def _decrypt_key(key_id, ciphertext):
+    try:
+        plaintext = decrypt_token(ciphertext)
+        if plaintext:
+            return plaintext
+    except Exception:
+        pass
+    logger.warning("Provider key decryption failed key_id=%d", key_id)
+    return None
 
-    A key is 'available' when:
-      - is_active = True
-      - daily_limit is NULL OR requests_today < daily_limit
-    Query callers pass reserve=True to atomically consume one provider-request
-    slot before network I/O. Other callers retain the existing success counter.
-    """
-    result = await db.execute(
-        select(ProviderAPIKey)
-        .where(
-            ProviderAPIKey.provider == provider.lower(),
-            ProviderAPIKey.is_active.is_(True),
-        )
-        .order_by(ProviderAPIKey.priority.asc())
+
+async def get_next_available_key(
+    db: AsyncSession,
+    provider: str,
+    after_id: int | None = None,
+    *,
+    reserve: bool = False,
+    exclude_ids=(),
+    only_id: int | None = None,
+) -> tuple[int, str] | None:
+    """Select by priority (or TTS cursor) and optionally reserve exactly one slot."""
+    provider = provider.strip().lower()
+    statement = (
+        select(ProviderAPIKey.id, ProviderAPIKey.encrypted_key)
+        .where(*_eligible(provider, _utc_now()), ProviderAPIKey.id.not_in(exclude_ids))
+        .order_by(ProviderAPIKey.priority, ProviderAPIKey.id)
     )
-    keys = result.scalars().all()
+    if only_id is not None:
+        statement = statement.where(ProviderAPIKey.id == only_id)
+    result = await db.execute(statement)
+    keys = result.all()
     if after_id is not None:
-        # TTS cycles eligible keys; other callers keep priority-first behavior.
-        keys = sorted(keys, key=lambda k: (k.id <= after_id, k.id))
-
-    for k in keys:
-        if k.is_within_limit:
-            try:
-                plain = decrypt_token(k.encrypted_key)
-            except Exception as exc:
-                logger.error("Failed to decrypt key id=%d: %s", k.id, exc)
-                continue
-            key_id = k.id
-            if reserve:
-                # Conditional UPDATE rechecks quota under the database row lock.
-                reserved = await db.execute(
-                    update(ProviderAPIKey).where(
-                        ProviderAPIKey.id == key_id, ProviderAPIKey.is_active.is_(True),
-                        (ProviderAPIKey.daily_limit.is_(None))
-                        | (ProviderAPIKey.requests_today < ProviderAPIKey.daily_limit),
-                    ).values(requests_today=ProviderAPIKey.requests_today + 1)
-                    .returning(ProviderAPIKey.id).execution_options(synchronize_session=False)
-                )
-                selected = reserved.scalar_one_or_none()
-                await db.commit()
-                if selected is None:
-                    continue
-            return (key_id, plain)
-
-    logger.warning("No available API keys for provider=%s", provider)
+        keys.sort(key=lambda key: (key.id <= after_id, key.id))
+    for key_id, ciphertext in keys:
+        plain = _decrypt_key(key_id, ciphertext)
+        if plain is None:
+            continue
+        if not reserve:
+            return key_id, plain
+        now = _utc_now()
+        result = await db.execute(
+            update(ProviderAPIKey)
+            .where(
+                ProviderAPIKey.id == key_id,
+                ProviderAPIKey.encrypted_key == ciphertext,
+                *_eligible(provider, now),
+            )
+            .values(**_daily_slot(now.date()))
+            .returning(ProviderAPIKey.id)
+            .execution_options(synchronize_session=False)
+        )
+        selected = result.scalar_one_or_none()
+        await db.commit()
+        if selected is not None:
+            return key_id, plain
+    if reserve:
+        await db.commit()
     return None
 
 
 async def mark_key_used(db: AsyncSession, key_id: int, *, reserved: bool = False) -> None:
-    """Update last_used_at; increment only if this call was not reserved already."""
+    """Record successful use; only legacy non-reserving callers increment here."""
+    now = _utc_now()
+    values = {} if reserved else _daily_slot(now.date())
     await db.execute(
         update(ProviderAPIKey)
         .where(ProviderAPIKey.id == key_id)
-        .values(
-            requests_today=ProviderAPIKey.requests_today if reserved else ProviderAPIKey.requests_today + 1,
-            last_used_at=datetime.datetime.now(datetime.UTC),
-        )
+        .values(last_used_at=now, **values)
+        .execution_options(synchronize_session=False)
     )
     await db.commit()
 
 
-async def mark_key_quota_exceeded(db: AsyncSession, key_id: int) -> None:
+def retry_after_seconds(value, now, *, default: int = 60) -> int:
+    """Use HTTP delta-seconds or an HTTP-date, with a 15-minute ceiling."""
+    if not isinstance(value, str):
+        return default
+    value = value.strip()
+    if value.isascii() and value.isdecimal():
+        digits = value.lstrip("0")
+        return min(int(digits or "0"), 900) if len(digits) <= 3 else 900
+    try:
+        until = parsedate_to_datetime(value)
+        if until.tzinfo is None:
+            until = until.replace(tzinfo=datetime.UTC)
+        seconds = math.ceil((until - now).total_seconds())
+        return min(seconds, 900) if seconds >= 0 else default
+    except (TypeError, ValueError, OverflowError):
+        return default
+
+
+def provider_status(error):
+    response = getattr(error, "response", None)
+    for value in (getattr(response, "status_code", None), getattr(error, "status_code", None)):
+        if type(value) is int and 400 <= value <= 599:
+            return value
+    return None
+
+
+def provider_retry_after(source):
+    response = getattr(source, "response", None)
+    for candidate in (response, source):
+        headers = getattr(candidate, "headers", None)
+        if headers:
+            for name, value in headers.items():
+                if name.lower() == "retry-after":
+                    return value
+    return None
+
+
+async def cool_rejected_key(db, key_id, error) -> bool:
+    """Record a key rejection while keeping generic service errors model-scoped."""
+    status = provider_status(error)
+    if status not in {401, 403, 429}:
+        return False
+    try:
+        await mark_key_quota_exceeded(
+            db,
+            key_id,
+            retry_after=provider_retry_after(error),
+            default_seconds=60 if status == 429 else 300,
+        )
+    except Exception as exc:
+        await db.rollback()
+        logger.warning("Provider cooldown persistence failed error_type=%s", type(exc).__name__)
+    return True
+
+
+async def mark_key_quota_exceeded(
+    db: AsyncSession,
+    key_id: int,
+    *,
+    retry_after=None,
+    confirmed_daily_reset: datetime.datetime | None = None,
+    default_seconds=60,
+) -> None:
+    """Exclude the key temporarily without changing quota counters or activation.
+
+    Pass an explicit reset instant only for a trusted signal identifying a
+    key-wide daily exhaustion. The upstream quota day need not be UTC.
     """
-    Called when a 429 is received. Sets requests_today = daily_limit
-    so the key is skipped on next call. Does NOT permanently disable it —
-    it will be re-enabled after midnight reset.
-    """
-    result = await db.execute(
-        select(ProviderAPIKey).where(ProviderAPIKey.id == key_id)
+    now = _utc_now()
+    seconds = retry_after_seconds(retry_after, now, default=default_seconds)
+    until = now + datetime.timedelta(seconds=seconds)
+    if confirmed_daily_reset is not None and confirmed_daily_reset.utcoffset() is not None:
+        until = max(until, confirmed_daily_reset.astimezone(datetime.UTC))
+    await db.execute(
+        update(ProviderAPIKey)
+        .where(
+            ProviderAPIKey.id == key_id,
+            or_(ProviderAPIKey.cooldown_until.is_(None), ProviderAPIKey.cooldown_until < until),
+        )
+        .values(cooldown_until=until)
+        .execution_options(synchronize_session=False)
     )
-    key = result.scalar_one_or_none()
-    if not key:
-        return
-
-    if key.daily_limit is not None:
-        # Push the counter to the limit so is_within_limit returns False
-        await db.execute(
-            update(ProviderAPIKey)
-            .where(ProviderAPIKey.id == key_id)
-            .values(requests_today=key.daily_limit)
-        )
-    else:
-        # No limit set — key is fully exhausted for today, disable it
-        await db.execute(
-            update(ProviderAPIKey)
-            .where(ProviderAPIKey.id == key_id)
-            .values(is_active=False)
-        )
     await db.commit()
-    logger.warning("Marked key id=%d as quota-exceeded for provider rotation.", key_id)
 
 
-async def get_key_for_model(db: AsyncSession, model_name: str) -> tuple[int, str] | None:
+async def get_key_for_model(
+    db: AsyncSession, model_name: str, *, reserve=False
+) -> tuple[int, str] | None:
     """
     Look up an AIModel in DB to determine its provider, then fetch the
     highest-priority available decrypted ProviderAPIKey for that provider.
@@ -315,9 +416,15 @@ async def get_key_for_model(db: AsyncSession, model_name: str) -> tuple[int, str
         # Fallback to search without provider prefix
         clean_name = model_name.rsplit("/", maxsplit=1)[-1]
         result = await db.execute(
-            select(AIModel).where(AIModel.name.ilike(f"%{clean_name}%"), AIModel.is_active.is_(True))
+            select(AIModel).where(
+                AIModel.name.ilike(f"%{clean_name}%"), AIModel.is_active.is_(True)
+            )
         )
         model = result.scalars().first()
 
-    provider = model.provider if model else (model_name.split("/", maxsplit=1)[0] if "/" in model_name else "groq")
-    return await get_next_available_key(db, provider)
+    provider = (
+        model.provider
+        if model
+        else (model_name.split("/", maxsplit=1)[0] if "/" in model_name else "groq")
+    )
+    return await get_next_available_key(db, provider, reserve=reserve)

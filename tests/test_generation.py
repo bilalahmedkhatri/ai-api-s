@@ -214,7 +214,9 @@ async def test_fallback_skips_small_context_and_uses_existing_order(setup_genera
     assert call.await_args.kwargs["model"] == "openai/gpt-4o"
     call.reset_mock()
     monkeypatch.setitem(model_router.litellm.model_cost["gpt-4o-mini"], "max_input_tokens", 128000)
-    call.side_effect = [RuntimeError("sensitive upstream error"), result()]
+    rejected = RuntimeError("sensitive upstream error")
+    rejected.status_code = 503
+    call.side_effect = [rejected, result()]
     response = await client.post("/api/v1/generate/", json={"prompt": "Hello"}, headers=headers)
     assert response.status_code == 200
     assert [c.kwargs["model"] for c in call.await_args_list] == [
@@ -256,7 +258,14 @@ async def test_timeout_never_retries_and_explicit_failures_are_bounded(setup_gen
     assert response.json()["detail"]["code"] == "provider_timeout"
     assert call.await_count == 1
     call.reset_mock()
-    call.side_effect = RuntimeError("secret prompt and key")
+    failure = RuntimeError("secret prompt and key")
+    call.side_effect = failure
+    response = await client.post("/api/v1/generate/", json={"prompt": "Hello"}, headers=headers)
+    assert response.status_code == 503
+    assert response.json()["detail"]["code"] == "generation_unavailable"
+    assert call.await_count == 1
+    call.reset_mock()
+    failure.status_code = 503
     response = await client.post("/api/v1/generate/", json={"prompt": "Hello"}, headers=headers)
     assert response.status_code == 503
     assert call.await_count == 2

@@ -63,7 +63,7 @@ async def test_llm_requests_overlap_and_keep_routing_and_usage(chat_db, monkeypa
     assert first["model"] == "openai/gpt-4o-mini" and first["max_tokens"] == 16
     assert first["api_key"] == "fake-secret" and first["num_retries"] == 0
     assert first["timeout"] == model_router.LLM_TIMEOUT
-    assert "fallbacks" not in first
+    assert first["fallbacks"] == [] and first["max_retries"] == 0
     assert second["model"] == "openai/gpt-4o"
     for result in results:
         assert (result.answer, result.model_used) == ("answer", "fake-actual-model")
@@ -75,7 +75,7 @@ async def test_llm_async_failure_propagates(chat_db, monkeypatch):
     monkeypatch.setattr(model_router.litellm, "acompletion", call)
     with pytest.raises(model_router.ModelRoutingError) as error:
         await model_router.call_llm("test", "general", db=chat_db)
-    assert call.await_count == 2
+    assert call.await_count == 1
     assert all(a["error_type"] == "TimeoutError" for a in error.value.attempts)
 
 
@@ -123,13 +123,19 @@ async def test_replicate_gpt_is_second_and_openrouter_is_excluded(chat_db, monke
     assert [model_router._model_name(m) for m in rows[:2]] == ["openai/gpt-4o-mini", "replicate/openai/gpt-4o-mini"]
     assert not any(m.provider == "openrouter" for m in rows)
     success = SimpleNamespace(choices=[SimpleNamespace(message=SimpleNamespace(content="ok"))], model="hosted-gpt")
-    call = AsyncMock(side_effect=[RuntimeError("primary failed"), success])
+    rejected = RuntimeError("primary failed")
+    rejected.status_code = 503
+    call = AsyncMock(side_effect=rejected)
+    hosted = AsyncMock(return_value=success)
     monkeypatch.setattr(model_router.litellm, "acompletion", call)
+    monkeypatch.setattr(model_router, "complete_hosted_gpt", hosted)
     monkeypatch.setattr(model_router.litellm, "completion_cost", lambda **kwargs: 0)
     result = await model_router.call_llm("test", "general", db=chat_db)
     assert result.answer == "ok"
-    assert [c.kwargs["model"] for c in call.await_args_list] == ["openai/gpt-4o-mini", "replicate/openai/gpt-4o-mini"]
-    assert call.await_args_list[1].kwargs["api_key"] == "replicate-secret"
+    assert [attempt["model"] for attempt in result.attempts] == ["openai/gpt-4o-mini", "replicate/openai/gpt-4o-mini"]
+    call.assert_awaited_once()
+    hosted.assert_awaited_once()
+    assert hosted.await_args.kwargs["api_key"] == "replicate-secret"
     chat_db.session.expire_all()
     excluded = chat_db.session.scalars(select(ProviderAPIKey).where(ProviderAPIKey.provider == "openrouter")).one()
     assert excluded.requests_today == 0
@@ -156,7 +162,9 @@ async def test_actual_provider_calls_remain_bounded(chat_db, monkeypatch):
         chat_db.session.add(AIModel(name=name, provider="openai"))
         monkeypatch.setitem(model_router.litellm.model_cost, name, {"mode": "chat"})
     chat_db.session.commit()
-    call = AsyncMock(side_effect=TimeoutError("isolated timeout"))
+    rejected = RuntimeError("isolated service rejection")
+    rejected.status_code = 503
+    call = AsyncMock(side_effect=rejected)
     monkeypatch.setattr(model_router.litellm, "acompletion", call)
     with pytest.raises(model_router.ModelRoutingError):
         await model_router.call_llm("test", "general", db=chat_db)
@@ -170,7 +178,9 @@ async def test_primary_failure_uses_db_fallback_and_records_real_usage(chat_db, 
         choices=[SimpleNamespace(message=SimpleNamespace(content="fallback answer"))],
         model="gpt-4o-snapshot", usage=SimpleNamespace(prompt_tokens=5, completion_tokens=4),
     )
-    call = AsyncMock(side_effect=[RuntimeError("fake-secret must not be recorded"), response])
+    rejected = RuntimeError("fake-secret must not be recorded")
+    rejected.status_code = 503
+    call = AsyncMock(side_effect=[rejected, response])
     monkeypatch.setattr(model_router.litellm, "acompletion", call)
     monkeypatch.setattr(model_router.litellm, "completion_cost", lambda **kwargs: 0.02)
     result = await model_router.call_llm("test", "general", db=chat_db)
@@ -270,8 +280,8 @@ async def test_reservation_compiles_with_postgres_quota_guard(chat_db, monkeypat
     monkeypatch.setattr(chat_db, "execute", capture)
     assert await get_next_available_key(chat_db, "openai", reserve=True)
     sql = statements[0]
-    assert "requests_today=(provider_api_keys.requests_today +" in sql
-    assert "provider_api_keys.requests_today < provider_api_keys.daily_limit" in sql
+    assert "requests_today=(CASE WHEN" in sql
+    assert "END < provider_api_keys.daily_limit" in sql and "cooldown_until" in sql
     assert "RETURNING provider_api_keys.id" in sql
     assert "total_count=" not in sql
 
@@ -317,11 +327,11 @@ async def test_endpoint_failures_are_recorded_safely_and_not_cached(chat_db, mon
             response = await client.post("/api/v1/query/", json={"query": "Calculate 2 + 2"},
                                          headers={"X-API-Key": key})
             assert response.status_code == 503 and "fake-secret" not in response.text
-    assert call.await_count == 4
+    assert call.await_count == 2
     cache.set.assert_not_awaited()
     rows = chat_db.session.scalars(select(FinalResponse)).all()
     assert len(rows) == 2
-    assert all(r.meta["status"] == "failed" and len(r.meta["model_attempts"]) == 2 for r in rows)
+    assert all(r.meta["status"] == "failed" and len(r.meta["model_attempts"]) == 1 for r in rows)
     assert all("fake-secret" not in r.meta_fields for r in rows)
     call.side_effect = None
     call.return_value = SimpleNamespace(
@@ -335,7 +345,7 @@ async def test_endpoint_failures_are_recorded_safely_and_not_cached(chat_db, mon
                                          headers={"X-API-Key": key, "Cache-Control": "no-cache"})
             assert response.status_code == 200 and response.json()["answer"] == "4"
             assert response.json()["routing"]["model_used"] == "gpt-4o-mini-actual"
-    assert call.await_count == 6  # Both no-cache requests reached the provider.
+    assert call.await_count == 4  # Both no-cache requests reached the provider.
     assert cache.set.await_count == 2
     completed = [r for r in chat_db.session.scalars(select(FinalResponse)) if r.meta["status"] == "completed"]
     assert len(completed) == 2

@@ -9,6 +9,7 @@ import logging
 import time
 from dataclasses import dataclass, field
 
+import httpx
 import litellm
 
 from app.core.config import settings
@@ -17,9 +18,24 @@ from app.services.generation_output import (
     complete_envelope_answer,
     split_generation_output,
 )
-from app.services.key_manager import get_next_available_key, mark_key_quota_exceeded, mark_key_used
+from app.services.key_manager import (
+    cool_rejected_key,
+    get_next_available_key,
+    mark_key_used,
+    provider_status,
+)
 from app.services.model_endpoints import chat_options
-from app.services.model_router import MAX_MODEL_ATTEMPTS, LLMResult, _model_name, _pick_models
+from app.services.model_router import (
+    EXPLICIT_PROVIDER_FAILURES,
+    MAX_MODEL_ATTEMPTS,
+    ChatCandidates,
+    LLMResult,
+    _model_name,
+    _pick_models,
+    ambiguous_replicate_failure,
+    chat_model_info,
+    complete_chat,
+)
 from app.services.query_telemetry import record_call
 
 logger = logging.getLogger(__name__)
@@ -39,12 +55,7 @@ class GenerationTrace:
 
 
 def _fits_budget(model, prompt: str) -> bool:
-    name = _model_name(model)
-    info = (
-        litellm.model_cost.get(name)
-        or litellm.model_cost.get(model.name)
-        or litellm.model_cost.get(name.split("/", 1)[1], {})
-    )
+    info = chat_model_info(model)
     input_limit = info.get("max_input_tokens")
     output_limit = info.get("max_output_tokens")
     # No token counter is used by the existing backend. UTF-8 bytes are a
@@ -54,8 +65,9 @@ def _fits_budget(model, prompt: str) -> bool:
     estimated_input = len(prompt.encode("utf-8")) + len(OUTPUT_INSTRUCTIONS.encode("utf-8")) + 256
     output = settings.generation_max_output_tokens
     return (
-        isinstance(input_limit, int)
-        and isinstance(output_limit, int)
+        type(input_limit) is int
+        and type(output_limit) is int
+        and info.get("supports_system_messages") is not False
         and output <= output_limit
         and estimated_input + output <= input_limit
     )
@@ -69,7 +81,8 @@ async def generate_text(
     attempted = 0
     request_started = time.monotonic()
     failure = GenerationError(503, "provider_unavailable", "No provider is currently available")
-    for model in await _pick_models(db, "openai/gpt-4o-mini"):
+    candidates = ChatCandidates(await _pick_models(db, "openai/gpt-4o-mini"))
+    for model in candidates:
         if attempted >= MAX_MODEL_ATTEMPTS:
             break
         name = _model_name(model)
@@ -78,8 +91,15 @@ async def generate_text(
         if not _fits_budget(model, prompt):
             attempt.update(error_type="InsufficientContext", elapsed_ms=0)
             continue
+        try:
+            options = await chat_options(db, model)
+        except ValueError:
+            attempt.update(error_type="IncompatibleEndpoint", elapsed_ms=0)
+            continue
         eligible = True
-        key = await get_next_available_key(db, model.provider, reserve=True)
+        key = await get_next_available_key(
+            db, model.provider, reserve=True, exclude_ids=candidates.rejected_keys
+        )
         if not key:
             attempt.update(error_type="NoEligibleKey", elapsed_ms=0)
             continue
@@ -89,9 +109,8 @@ async def generate_text(
         response = None
         outcome_error = None
         try:
-            options = await chat_options(db, model)
             response = await asyncio.wait_for(
-                litellm.acompletion(
+                complete_chat(
                     model=name,
                     api_key=secret,
                     messages=[
@@ -100,11 +119,7 @@ async def generate_text(
                     ],
                     max_tokens=settings.generation_max_output_tokens,
                     timeout=settings.generation_provider_timeout_seconds,
-                    num_retries=0,
-                    max_retries=0,
-                    fallbacks=[],
                     **options,
-                    **{"no-log": True},
                 ),
                 timeout=settings.generation_provider_timeout_seconds,
             )
@@ -159,7 +174,7 @@ async def generate_text(
                 else:
                     answer, trace.title = split_generation_output(answer, prompt)
                 answer.encode("utf-8")
-            except (AttributeError, IndexError, TypeError, ValueError):
+            except (AttributeError, IndexError, KeyError, TypeError, ValueError):
                 raise GenerationError(
                     502, "invalid_provider_result", "Provider returned malformed text output"
                 ) from None
@@ -172,7 +187,7 @@ async def generate_text(
             attempt.update(
                 status="failed",
                 error_type=type(exc).__name__,
-                status_code=getattr(exc, "status_code", getattr(exc, "status", None)),
+                status_code=provider_status(exc),
             )
             logger.warning(
                 "Generation attempt request_id=%s model=%s error_type=%s elapsed_ms=%.1f",
@@ -190,7 +205,7 @@ async def generate_text(
                 raise GenerationError(
                     504, "provider_timeout", "Provider timed out; completion is unknown"
                 ) from None
-            if isinstance(exc, litellm.APIConnectionError):
+            if isinstance(exc, (litellm.APIConnectionError, httpx.TransportError)):
                 raise GenerationError(
                     502,
                     "provider_connection_error",
@@ -200,12 +215,25 @@ async def generate_text(
                 raise GenerationError(
                     422, "provider_refusal", "Provider declined this request"
                 ) from None
-            if getattr(exc, "status_code", None) == 429:
-                await mark_key_quota_exceeded(db, key_id)
-            # Existing bounded DB fallback order, only for explicit failures.
+            if (
+                ambiguous_replicate_failure(name, exc)
+                or provider_status(exc) not in EXPLICIT_PROVIDER_FAILURES
+            ):
+                raise GenerationError(
+                    503, "generation_unavailable", "Provider completion is unknown"
+                ) from None
+            if await cool_rejected_key(db, key_id, exc):
+                candidates.reject(model, key_id)
             continue
         finally:
-            telemetry = record_call("chat", name, started, response=response, error=outcome_error, provider=model.provider)
+            telemetry = record_call(
+                "chat",
+                name,
+                started,
+                response=response,
+                error=outcome_error,
+                provider=model.provider,
+            )
             attempt.update(
                 {
                     key: telemetry[key]

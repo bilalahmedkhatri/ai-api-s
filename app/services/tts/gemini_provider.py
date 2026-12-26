@@ -20,6 +20,7 @@ from app.services.key_manager import (
     get_next_available_key,
     mark_key_quota_exceeded,
     mark_key_used,
+    provider_retry_after,
 )
 from app.services.tts.audio_utils import merge_wav_bytes, pcm_to_wav
 from app.services.tts.constants import (
@@ -42,10 +43,13 @@ _key_requests: dict[str, asyncio.Semaphore] = {}
 _fallback_cursor = 0
 
 
-async def _next_pool_key(provider):
+async def _next_pool_key(provider, *, reserve=False, only_id=None, exclude_ids=()):
     async with _key_lock:
         async with AsyncSessionLocal() as session:
-            result = await get_next_available_key(session, provider=provider, after_id=_key_cursor.get(provider))
+            result = await get_next_available_key(
+                session, provider=provider, after_id=_key_cursor.get(provider),
+                reserve=reserve, only_id=only_id, exclude_ids=exclude_ids,
+            )
         if result:
             _key_cursor[provider] = result[0]
             logger.info('TTS provider key selected provider=%s key_id=%s', provider, result[0])
@@ -128,7 +132,7 @@ async def _mark_used(key: _ActiveKey) -> None:
     if key.rotating and key.key_id is not None:
         try:
             async with AsyncSessionLocal() as s:
-                await mark_key_used(s, key.key_id)
+                await mark_key_used(s, key.key_id, reserved=True)
         except Exception:  # non-critical
             pass
 
@@ -138,6 +142,7 @@ async def _synthesize_chunk(
 ) -> bytes:
     last_exc: Exception | None = None
     skip_wait = False
+    rejected_keys = set()
 
     for attempt in range(GEMINI_TTS_MAX_RETRIES + 1):
         if attempt and not skip_wait:
@@ -148,6 +153,18 @@ async def _synthesize_chunk(
             )
             await asyncio.sleep(wait)
         skip_wait = False
+
+        if key.rotating:
+            selected = await _next_pool_key(
+                provider, reserve=True, only_id=key.key_id, exclude_ids=rejected_keys,
+            )
+            if selected is None:
+                selected = await _next_pool_key(provider, reserve=True, exclude_ids=rejected_keys)
+            if selected is None:
+                if last_exc is not None and rejected_keys:
+                    raise RuntimeError("GEMINI_QUOTA_EXCEEDED: no eligible Gemini database key") from None
+                raise RuntimeError("No eligible Gemini database key for this chunk")
+            key.key_id, key.value = selected
 
         try:
             identity = hashlib.sha256(key.value.encode()).hexdigest()
@@ -182,15 +199,13 @@ async def _synthesize_chunk(
                 if key.key_id is not None:
                     try:
                         async with AsyncSessionLocal() as s:
-                            await mark_key_quota_exceeded(s, key.key_id)
+                            await mark_key_quota_exceeded(s, key.key_id, retry_after=provider_retry_after(resp))
                     except Exception:
                         pass
-                nxt = await _next_pool_key(provider)
-                if nxt:
-                    key.key_id, key.value = nxt
-                    logger.warning("Gemini 429 — rotated to next DB key (id=%s)", key.key_id)
+                    rejected_keys.add(key.key_id)
+                if attempt < GEMINI_TTS_MAX_RETRIES:
                     last_exc = RuntimeError("GEMINI_QUOTA_EXCEEDED: rotated to next DB key")
-                    skip_wait = True  # retry immediately with the fresh key
+                    skip_wait = True  # retry immediately if a different DB key can be reserved
                     continue
             logger.warning("Gemini quota exhausted HTTP=429 key_id=%s provider=%s", key.key_id, provider)
             raise RuntimeError("GEMINI_QUOTA_EXCEEDED: provider returned HTTP 429")
